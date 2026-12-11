@@ -14,13 +14,13 @@ from agent import provider
 from agent.core.building_messages import build_assistant_message, build_tool_message
 from agent.core.perception.perception_admission import mark_readback_miss
 from agent.core.perception.perception_anchor import ModelAnchorBuilder, anchor_facts
-from agent.core.perception.perception_engine import PerceptionBuilder
+from agent.core.perception.perception_engine import PerceptionBuilder, _last_input_usage
 from agent.core.model.registry import ModelRegistry
 from agent.core.storage.sqlite.memory_retrieval import MemoryRetriever
 from agent.core.storage.sqlite.runtime_storage import RuntimeStorage
-from agent.types.context import ContextBudget, render_anchor
+from agent.types.context import render_anchor
 from agent.types.conversation import Message, ToolCall
-from agent.types.memory.scope import MemoryScope
+from agent.types.memory.scope import IdentityScope
 from agent.types.memory.source import TurnRecord
 from agent.types.model import ToolCallRequest
 from agent.types.perception.admission import AdmissionBand, AdmissionPolicy
@@ -34,7 +34,7 @@ def long_output(head, size=7000):
 def add_turn(storage, session, scope, user_text, answer, *, body=None, error=False):
     number = len(storage.executions.list_turns(session.session_id)) + 1
     turn_id = f"{session.session_id}-t{number}"
-    user = session.add_message(Message(role="user", content_text=user_text, trajectory_id=turn_id))
+    user = session.add_message(Message(role="user", content_text=user_text, turn_id=turn_id))
     assistant_ids, call_ids = [], []
     if body is not None:
         call_id = f"{turn_id}-tool"
@@ -42,21 +42,17 @@ def add_turn(storage, session, scope, user_text, answer, *, body=None, error=Fal
                                   arguments={"path": f"fixtures/report-{number}.txt"})
         request.arguments_raw = json.dumps(request.arguments)
         assistant = session.add_message(build_assistant_message("", [request]))
-        assistant.trajectory_id = turn_id
-        assistant_ids.append(assistant.message_id)
-        call = ToolCall(tool_call_id=call_id, session_id=session.session_id, trajectory_id=turn_id,
-                        tool_name=request.name, arguments=request.arguments, status="error" if error else "success",
-                        result_text=None if error else body, error=body if error else None)
+        assistant.turn_id = turn_id
+        call = ToolCall(tool_call_id=call_id, provider_tool_call_id=call_id, session_id=session.session_id, turn_id=turn_id,
+                        tool_name=request.name, arguments_json=request.arguments, status="error" if error else "success",
+                        result_json=None if error else {"text": body}, error_text=body if error else None)
         session.tool_calls.append(call)
         observation = session.add_message(build_tool_message(call))
-        observation.trajectory_id = turn_id
-        call_ids.append(call_id)
-    assistant = session.add_message(Message(role="assistant", content_text=answer, trajectory_id=turn_id))
-    assistant_ids.append(assistant.message_id)
+        observation.turn_id = turn_id
+    assistant = session.add_message(Message(role="assistant", content_text=answer, turn_id=turn_id))
     storage.sessions.commit_turn(session, TurnRecord(
-        turn_id=turn_id, session_id=session.session_id, scope=scope, user_message_id=user.message_id,
-        assistant_message_ids=tuple(assistant_ids), tool_call_ids=tuple(call_ids),
-        started_at=user.created_at, finished_at=assistant.created_at, completed=True, interrupted=False, error=None,
+        turn_id=turn_id, session_id=session.session_id, user_message_id=user.message_id,
+        started_at=user.created_at, finished_at=assistant.created_at, status="completed",
     ), scope=scope)
     return user, assistant
 
@@ -107,24 +103,23 @@ def probe_admission(storage, scope):
     judge = provider.build_context_judge()
     policy = AdmissionPolicy(mode="shadow", min_chars=512, edge_chars=120,
         bands=(AdmissionBand(usage=0.01, defer_below=0.35, trim_below=0.75),))
-    budget = ContextBudget(model_context_tokens=100512, reserved_output_tokens=512)
     print("[live] JEV: 降低准入触发阈值到 1%，调用真实 Judge", flush=True)
-    shadow = PerceptionBuilder(context_judge=judge, admission_policy=policy).build(session, budget=budget)
+    shadow = PerceptionBuilder(context_judge=judge, admission_policy=policy).build(session)
     session.context_verdicts = shadow.verdicts
-    active = PerceptionBuilder(context_judge=judge, admission_policy=policy.model_copy(update={"mode": "active"})).build(session, budget=budget)
+    active = PerceptionBuilder(context_judge=judge, admission_policy=policy.model_copy(update={"mode": "active"})).build(session)
     assert [message.model_dump(mode="json") for message in session.messages] == original
-    assert shadow.metrics.tokens_used >= active.metrics.tokens_used
+    assert sum(len(str(m.get("content", ""))) for m in shadow.messages) >= sum(len(str(m.get("content", ""))) for m in active.messages)
     readback = None
     rejected = next((verdict for verdict in active.verdicts.values() if verdict.action != "keep"), None)
     if rejected is not None:
         reference = f"tool:{rejected.tool_call_id}"
-        raw = next(call.result_text for call in session.tool_calls if call.tool_call_id == rejected.tool_call_id)
+        raw = next(call.text for call in session.tool_calls if call.tool_call_id == rejected.tool_call_id)
         page = MemoryRetriever(storage.db).read(scope, reference, limit=10000)
         assert page is not None and page.content == raw
         session.context_verdicts, pinned = mark_readback_miss(active.verdicts, reference,
             applied_message_ids=active.applied_admission_message_ids)
         assert pinned is not None and pinned.missed and pinned.action == "keep"
-        restored = PerceptionBuilder(admission_policy=policy.model_copy(update={"mode": "active"})).build(session, budget=budget)
+        restored = PerceptionBuilder(admission_policy=policy.model_copy(update={"mode": "active"})).build(session)
         assert any(message.get("role") == "tool" and message.get("content") == raw for message in restored.messages)
         readback = {"reference": reference, "chars": len(raw), "sqlite_exact": True, "pinned_full_text": True}
     judge_verdicts = sum(verdict.source == "judge" for verdict in shadow.verdicts.values())
@@ -148,11 +143,12 @@ def probe_anchor(storage, scope):
     add_turn(storage, session, scope, "Action moved into core/action. Its capabilities must remain intact.", "Action execution behavior remains unchanged.")
     session.add_message(Message(role="user", content_text="Continue Orion. State the database, current retention, and migration verification status."))
     original = [message.model_dump(mode="json") for message in session.messages]
+    if _last_input_usage(session) is None:
+        return {"skipped": "fixture has no main API usage; local token estimation is disabled"}
     model = RecordedModel(ModelRegistry.default().get(), storage.db.path.parent / "anchor-calls.json")
-    budget = ContextBudget(model_context_tokens=12024, reserved_output_tokens=1024)
     builder = PerceptionBuilder(anchor_builder=ModelAnchorBuilder(model))
-    print("[live] Anchor: 使用真实默认模型，临时输入预算 11000", flush=True)
-    first = builder.build(session, budget=budget, trace_id="live-anchor-created")
+    print("[live] Anchor: 使用真实默认模型，读取主模型 API 真实 input 用量", flush=True)
+    first = builder.build(session, trace_id="live-anchor-created")
     assert first.anchor_updated and first.anchor is not None, first.metrics.model_dump()
     assert first.metrics.anchor_status == "created" and first.metrics.anchor_error_code is None
     assert first.anchor.covered_turn_count >= 3
@@ -168,7 +164,7 @@ def probe_anchor(storage, scope):
     restored = RuntimeStorage.open(storage.db.path).sessions.find(session.session_key)
     assert restored.context_anchor == first.anchor
     restored.add_message(Message(role="user", content_text="Continue the same project."))
-    reused = builder.build(restored, budget=ContextBudget(model_context_tokens=50512, reserved_output_tokens=512))
+    reused = builder.build(restored)
     assert reused.metrics.anchor_status == "reused" and not reused.anchor_updated
     restored.messages.pop()
     add_turn(storage, restored, scope, "New correction: retention is now 45 days, overriding 30 days.",
@@ -176,7 +172,7 @@ def probe_anchor(storage, scope):
     add_turn(storage, restored, scope, "Inspect the migration fixture; its failed check still has not been fixed.",
              "The missing index remains unresolved.", body=long_output("Additional migration fixture inventory.", 3700))
     restored.add_message(Message(role="user", content_text="Answer in one sentence: database type, newest retention in days, and whether the migration verification passed."))
-    extended = builder.build(restored, budget=budget, trace_id="live-anchor-extended")
+    extended = builder.build(restored, trace_id="live-anchor-extended")
     assert extended.metrics.anchor_status == "extended" and extended.anchor is not None
     assert extended.anchor.covered_turn_count > first.anchor.covered_turn_count
     print("[live] 主模型读取压缩后的历史并回答事实问题", flush=True)
@@ -184,7 +180,7 @@ def probe_anchor(storage, scope):
     assert "SQLite" in answer.text and "45" in answer.text, answer.text
     assert any(word in answer.text.lower() for word in ("fail", "not", "未", "失败", "没")), answer.text
     return {"live_anchor_ok": True, "provider": model.delegate.name, "model": model.delegate.model_name,
-            "input_budget": budget.max_input_tokens, "created": first.metrics.model_dump(),
+            "created": first.metrics.model_dump(),
             "reused": reused.metrics.model_dump(), "extended": extended.metrics.model_dump(),
             "anchor": extended.anchor.model_dump(mode="json"), "rendered": render_anchor(extended.anchor),
             "model_calls": model.calls, "answer": answer.text, "answer_usage": answer.usage,
@@ -200,7 +196,7 @@ def main():
     if db_path.exists():
         parser.error("输出目录已经包含数据库，请使用新的目录")
     storage = RuntimeStorage.open(db_path)
-    scope = MemoryScope(tenant_id="perception-live", user_id="synthetic")
+    scope = IdentityScope(tenant_id="perception-live", user_id="synthetic")
     report = {"jev": {"url": provider.JEV_BASE_URL, "model": provider.JEV_MODEL,
               "configured_mode": provider.CONTEXT_ADMISSION_MODE, "key_configured": bool(provider.JEVMODEL_API_KEY)}}
     for name, probe in (("admission", probe_admission), ("anchor", probe_anchor)):

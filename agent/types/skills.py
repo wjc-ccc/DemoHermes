@@ -1,16 +1,16 @@
-"""skills 数据契约。"""
+"""skills 数据契约。启动只使用目录里的文件；revision 只存在于版本库。"""
 from __future__ import annotations
 import hashlib
 import json
 import re
 from typing import Literal
-from pydantic import BaseModel, BaseModel as PydanticModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field
+from agent.types.perception.snapshot import ContextBlock
 
 
-SkillSource = Literal["builtin", "generated", "user"]
+SkillSource = Literal["user", "system"]
 
-
-SkillStatus = Literal["draft", "active", "disabled"]
+_USER_ID = re.compile(r"^[A-Za-z0-9_.:@-]{1,128}$")
 
 
 def frontmatter_value(raw: str) -> str:
@@ -23,41 +23,35 @@ def content_hash_of(body: str) -> str:
     return hashlib.sha256((body or "").encode("utf-8")).hexdigest()[:16]
 
 
-class Skill(PydanticModel):
+def valid_user_id(raw: str | None) -> str | None:
+    """用户身份必须符合 schema；空值或非法字符都不能用来召回 user 技能。"""
+    text = (raw or "").strip()
+    if not text or _USER_ID.fullmatch(text) is None:
+        return None
+    return text
+
+
+class Skill(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     name: str = Field(default_factory=str, description="技能名（目录名 == frontmatter name）")
     description: str = Field(default_factory=str, description="做什么 + 何时使用（Level 1 注入）")
     body: str = Field(default_factory=str, description="完整正文（Level 2 加载）")
     path: str = Field(default_factory=str, description="SKILL.md 所在路径")
-    status: SkillStatus = Field(default="active", description="draft|active|disabled")
-    revision: int = Field(default=1, ge=1, description="内容版本；每次写入递增")
-    source: SkillSource = Field(default="user", description="builtin|generated|user")
-    scope_key: str = Field(
-        default="",
-        description="生成型技能的可见作用域；空串表示全局（builtin / 人工维护）",
-    )
-    origin_turn_id: str = Field(default_factory=str, description="沉淀来源 turn")
-    required_tools: tuple[str, ...] = Field(
-        default_factory=tuple, description="正文依赖的工具；缺失时不应被选中"
-    )
+    source: SkillSource = Field(default="system", description="user|system；缺省为 system")
+    owner: str = Field(default="", description="source=user 时的所属用户；system 为空")
 
     @property
     def content_hash(self) -> str:
-        """正文指纹；用于去重、环境快照和回放可复现性。"""
+        """正文指纹，只标识本轮冻结的说明，不参与选择。"""
         return content_hash_of(self.body)
 
-    @property
-    def is_active(self) -> bool:
-        return self.status == "active"
-
-    def summary_line(self) -> str:
-        """Level 1：注入 system prompt 的一行摘要。"""
-        return f"- {self.name}: {self.description}"
-
-    def visible_in(self, scope_key: str | None) -> bool:
-        """全局技能对所有会话可见；带 scope 的生成型技能只对该会话可见。"""
-        if not self.scope_key:
+    def visible_to(self, user_id: str | None) -> bool:
+        """system 始终可见。user 技能只有所属用户通过 schema 后才进入该用户的快照。"""
+        if self.source != "user":
             return True
-        return bool(scope_key) and self.scope_key == scope_key
+        caller = valid_user_id(user_id)
+        return caller is not None and caller == self.owner
 
     def render(self) -> str:
         """渲染回 SKILL.md 全文；frontmatter 值一律经过单行化处理。"""
@@ -65,16 +59,10 @@ class Skill(PydanticModel):
             "---",
             f"name: {self.name}",
             f"description: {frontmatter_value(self.description)}",
-            f"status: {self.status}",
-            f"revision: {self.revision}",
             f"source: {self.source}",
         ]
-        if self.scope_key:
-            lines.append(f"scope: {frontmatter_value(self.scope_key)}")
-        if self.origin_turn_id:
-            lines.append(f"origin_turn: {frontmatter_value(self.origin_turn_id)}")
-        if self.required_tools:
-            lines.append(f"required_tools: {', '.join(self.required_tools)}")
+        if self.source == "user":
+            lines.append(f"owner: {frontmatter_value(self.owner)}")
         lines.append("---")
         body = (self.body or "").strip()
         if not body.startswith("#"):
@@ -82,78 +70,49 @@ class Skill(PydanticModel):
         return "\n".join(lines) + "\n\n" + body + "\n"
 
 
-class SkillRef(BaseModel):
-    """本轮被选中的技能及其确定版本的正文。"""
-
-    model_config = ConfigDict(frozen=True)
-
-    name: str
-    revision: int
-    content_hash: str
-    description: str = ""
-    body: str = ""
+_SUMMARY_HEADER = (
+    "## 可用技能（Skills）\n"
+    "以下技能可显著提升特定任务的表现。当用户请求与某技能描述匹配时，"
+    "先调用 use_skill 工具加载该技能的完整说明，再严格按说明执行。\n"
+)
 
 
-class SkillSelection(BaseModel):
-    """一个 turn 冻结的技能选择结果。
+class SkillSnapshot(BaseModel):
+    """一个 turn 冻结的技能快照。
 
-    冻结的意义：同一 turn 内多次模型迭代看到的摘要与正文完全一致，
-    turn 中途发生的写盘/晋升只影响下一 turn（与 MemorySnapshot 语义对齐）。
+    同一 turn 内多次模型迭代看到的摘要与正文完全一致。
+    user_id 为空表示这次快照只含 system 技能。
     """
 
     model_config = ConfigDict(frozen=True)
 
-    summary_prompt: str = ""
-    selected: tuple[SkillRef, ...] = ()
+    selected: tuple[Skill, ...] = ()
+    user_id: str = ""
 
-    @property
-    def summary_chars(self) -> int:
-        return len(self.summary_prompt)
-
-    def load(self, name: str) -> SkillRef | None:
+    def load(self, name: str) -> Skill | None:
         target = (name or "").strip()
         for ref in self.selected:
             if ref.name == target:
                 return ref
         return None
 
+    def render(self) -> tuple[ContextBlock, ...]:
+        """Level 1：全部可见技能的名字和描述。"""
+        if not self.selected:
+            return ()
+        summary = _SUMMARY_HEADER + "\n".join(f"- {ref.name}: {ref.description}" for ref in self.selected)
+        return (ContextBlock(kind="skill", content=summary),)
 
-SkillChangeAction = Literal["create", "patch", "promote", "disable", "rollback"]
-
-
-class SkillDraft(BaseModel):
-    """一份待落盘的技能内容（领域载体，不是某个函数的参数包）。"""
-
-    model_config = ConfigDict(frozen=True)
-
-    name: str
-    description: str
-    body: str
-    source: SkillSource = "generated"
-    scope_key: str = ""
-    origin_turn_id: str = ""
-    required_tools: tuple[str, ...] = ()
-
-
-class SkillChangeRequest(BaseModel):
-    """一次技能变更请求。"""
-
-    model_config = ConfigDict(frozen=True)
-
-    action: SkillChangeAction
-    name: str = ""
-    draft: SkillDraft | None = None
-    old_string: str = ""
-    new_string: str = ""
-    expected_revision: int | None = None
-    target_revision: int | None = None
-    actor: str = "system"
-    reason: str = ""
-    turn_id: str | None = None
+    def render_loaded(self, name: str) -> str | None:
+        """Level 2：use_skill 回注给模型的完整说明。"""
+        ref = self.load(name)
+        if ref is None:
+            return None
+        return f"已加载技能「{ref.name}」，请严格按以下说明执行：\n\n{ref.body}"
 
 
 class SkillChangeResult(BaseModel):
-    """变更结果；code 是稳定的机器可读原因，便于审计与测试断言。"""
+    """导入、改属主或恢复的结果。revision 来自版本库，不来自文件。"""
 
     model_config = ConfigDict(frozen=True)
 
@@ -161,6 +120,13 @@ class SkillChangeResult(BaseModel):
     code: str
     name: str = ""
     revision: int = 0
-    status: str = ""
+    source: str = ""
     path: str = ""
     detail: str = ""
+
+
+from agent.types.config import PolicyConfig
+
+
+class SkillsConfig(PolicyConfig):
+    directories: tuple[str, ...] = ("skills",)

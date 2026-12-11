@@ -3,17 +3,23 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from agent.types.memory.scope import MemoryScope
-from agent.types.conversation import SessionReset, Message, Session, ToolCall
-from agent.types.memory.source import TurnRecord
+from pydantic import ValidationError
+from agent.types.context import AdmissionVerdict, Anchor
+from agent.types.conversation import SessionReset, Session
 from .codec import milliseconds
-from .errors import AuditConflictError, SessionIntegrityError
-from .execution_store import insert_turn, insert_session_facts
-from .job_store import enqueue_job
-from .memory_card_decisions import SqliteMemoryCardDecisions
-from agent.types.storage import ArchivedMessage, TurnCommitResult, MemoryMutationReceipt
+from .errors import SessionIntegrityError
+from .execution_store import (
+    TOOL_CALL_COLUMNS, insert_perception, insert_session_facts, insert_turn, load_messages, load_stored_tool_call,
+)
+from agent.types.storage import ArchivedMessage
 
 logger = logging.getLogger(__name__)
+_ANCHOR_SLOTS = ('intent','changes','decisions','next_steps','excluded')
+_SESSION_COLUMNS = (
+    "session_id", "session_key", "is_current", "scope_key", "organization_id", "tenant_id", "user_id",
+    "project_id", "channel", "author_id", "status", "created_at", "updated_at", "last_active_at",
+    "last_input_tokens",
+)
 
 def _escape_like(text):
     return text.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')
@@ -29,29 +35,35 @@ class SqliteSessionArchiveReader:
                 "JOIN sessions s ON m.session_id=s.session_id WHERE s.scope_key=? "
                 "AND py_casefold(m.content_text) LIKE ? ESCAPE '\\' ORDER BY m.created_at DESC LIMIT ?",
                 (scope.storage_key,f'%{_escape_like(wanted.casefold())}%',limit)).fetchall()
-        return [ArchivedMessage(*r[:3],r[3]/1000) for r in rows]
+        return [ArchivedMessage(*r) for r in rows]
 
 class SqliteSessionStore:
     """一个深 Store interface：会话恢复、Turn 原子提交和 outbox 调度。"""
 
-    def __init__(self, database, *, executions, jobs, id_factory=None, extractor_version='memory-extractor-v3', review_scheduler=None, card_mutator=None):
+    def __init__(self, database, *, executions, memory_jobs, id_factory=None, review_scheduler=None, card_mutator=None):
         self.db = database
         self._db_path = database.path
         self.executions = executions
-        self.jobs = jobs
+        self.memory_jobs = memory_jobs
         self._id_factory = id_factory
-        self._extractor_version = extractor_version
-        self._review_scheduler = review_scheduler
-        self._card_mutator = card_mutator
+        from agent.core.memory.commit import MemoryTurnCommitter
+        self._memory_committer = MemoryTurnCommitter(
+            jobs=memory_jobs, scheduler=review_scheduler, card_mutator=card_mutator)
         self._action_commit_hook = None
+
+    def attach_memory_committer(self, memory):
+        """装配时注入记忆模块，轮次事务不解释记忆卡片或曝光。"""
+        self._memory_committer = memory
 
     def attach_action_commit_hook(self, hook):
         """启动时注入可选事务 hook；本 Store 不导入 action 模块。"""
         self._action_commit_hook = hook
 
-    def _new_session(self, session_key, channel, author_id):
+    def _new_session(self, session_key, channel, author_id, scope):
         return Session(session_id=self._id_factory() if self._id_factory else str(uuid.uuid4()),
-                       session_key=session_key,channel=channel,author_id=author_id)
+                       session_key=session_key, channel=channel, author_id=author_id,
+                       scope_key=scope.storage_key, organization_id=scope.organization_id,
+                       tenant_id=scope.tenant_id, user_id=scope.user_id, project_id=scope.project_id)
 
     def find(self, session_key):
         with self.db.read() as conn:
@@ -72,74 +84,37 @@ class SqliteSessionStore:
             if row:
                 if row[1] != scope.storage_key:
                     raise SessionIntegrityError(f'session_key={session_key} 的 scope 与请求 scope 不一致')
-                return self._load_session(conn,row[0])
-            session = self._new_session(session_key,channel,author_id)
+                session = self._load_session(conn,row[0])
+                if (session.organization_id, session.tenant_id, session.user_id, session.project_id) == (None, None, None, None):
+                    conn.execute(
+                        'UPDATE sessions SET organization_id=?,tenant_id=?,user_id=?,project_id=? WHERE session_id=?',
+                        (scope.organization_id, scope.tenant_id, scope.user_id, scope.project_id, session.session_id))
+                    session.organization_id, session.tenant_id = scope.organization_id, scope.tenant_id
+                    session.user_id, session.project_id = scope.user_id, scope.project_id
+                return session
+            session = self._new_session(session_key,channel,author_id,scope)
             self._upsert_session(conn,session,scope)
             return session
 
-    def commit_turn(self, session, turn, *, scope):
+    def commit_turn(self, session, turn, *, scope, perception=None):
         """同一事务提交 Session、Turn、事实和待审 outbox。"""
         if turn.session_id != session.session_id:
             raise SessionIntegrityError('Turn 属于其他会话')
-        receipts = []
         with self.db.write() as conn:
             self._upsert_session(conn,session,scope)
-            sequence = insert_turn(conn,turn)
-            insert_session_facts(conn,session,turn)
+            _save_context(conn,session)
+            sequence = insert_turn(conn, turn, scope_key=scope.storage_key)
+            insert_perception(conn, turn.turn_id, perception)
+            insert_session_facts(conn, session)
             # ACTION-HOOK-06：提交暂存卡片前核验 action 领取凭证；未启用时无 hook。
             # 事务回执与业务修改同时提交，详见 agent/core/action/docs/INTEGRATION.md。
             if self._action_commit_hook is not None:
                 self._action_commit_hook.before_commit(conn, session, turn)
-            if self._card_mutator is not None and turn.completed and not turn.interrupted:
-                for call in session.tool_calls:
-                    if call.trajectory_id != turn.turn_id or not call.ok or call.tool_name != "memory_edit":
-                        continue
-                    mutation = call.pending_mutation
-                    if mutation is not None:
-                        source_message_id = turn.user_message_id
-                        if self._action_commit_hook is not None:
-                            source_message_id = call.action_evidence.source_message_id if call.action_evidence is not None else source_message_id
-                        item = self._card_mutator.apply(conn, scope, source_message_id, mutation)
-                        receipts.append(MemoryMutationReceipt(item.item_id, item.revision, item.content_hash))
-                        if self._action_commit_hook is not None:
-                            self._action_commit_hook.record_mutation(conn, call, item)
+            self._memory_committer.apply_turn(conn, session, turn, scope=scope,
+                on_mutation=self._action_commit_hook.record_mutation if self._action_commit_hook is not None else None)
             if self._action_commit_hook is not None:
                 self._action_commit_hook.finish_turn(conn, session, turn)
-            # 曝光与事实、卡片编辑和反馈 outbox 同事务提交，避免崩溃留下孤立计数。
-            source = next((message for message in session.messages
-                           if message.message_id == turn.user_message_id and message.role == "user"), None)
-            if source is not None:
-                decisions = SqliteMemoryCardDecisions(self.db)
-                for exposure in source.metadata.get("memory_exposures", ()):
-                    decisions.record_exposure(
-                        conn, scope=scope, card_id=exposure["card_id"],
-                        card_revision=exposure["card_revision"], turn_id=turn.turn_id,
-                        model_key=exposure["model_key"], card_content=exposure["card_content"],
-                        context={**exposure["context"], "source_user_message_id": turn.user_message_id},
-                    )
-            if self._review_scheduler is not None:
-                self._review_scheduler.record_turn(conn, turn)
-            else:
-                enqueue_job(conn,job_type='memory.extract',handler_version=self._extractor_version,
-                    session_id=session.session_id,turn_id=turn.turn_id,job_id=turn.turn_id,
-                    dedupe_key=f'memory.extract:{self._extractor_version}:{turn.turn_id}',
-                    input={'turn_id':turn.turn_id,'from_turn_no':sequence,'to_turn_no':sequence,
-                           'trigger_type':'turn_committed'})
-            # 已曝光卡片在所有终态轮次落库后评估，失败轮次也保留局部执行证据。
-            from agent.types.memory.feedback import feedback_handler_version
-            models = conn.execute(
-                "SELECT DISTINCT model_key FROM memory_card_decisions "
-                "WHERE turn_id=? AND decision_type='usage' AND judged_at IS NULL",
-                (turn.turn_id,),
-            ).fetchall()
-            for (model_key,) in models:
-                enqueue_job(conn, job_type='memory.feedback',
-                    handler_version=feedback_handler_version(model_key),
-                    session_id=session.session_id, turn_id=turn.turn_id,
-                    dedupe_key=f'memory.feedback:{model_key}:{turn.turn_id}',
-                    input={'turn_id':turn.turn_id,'model_key':model_key})
 
-        return TurnCommitResult(turn.turn_id, persisted=True, mutations=tuple(receipts))
 
     def close_and_reset(self, session_key, session, *, scope, channel='', author_id=''):
         with self.db.write() as conn:
@@ -147,25 +122,20 @@ class SqliteSessionStore:
                                   (session_key,)).fetchone()
             if not active or active[0] != session.session_id:
                 raise SessionIntegrityError('被重开的会话已经不是当前会话')
-            closed = session.model_copy(update={'status':'completed'})
+            closed = session.model_copy(update={'status':'completed', 'is_current': False})
             self._upsert_session(conn,closed,scope)
-            insert_session_facts(conn,closed,None)
-            conn.execute('UPDATE sessions SET is_current=0 WHERE session_id=?',(closed.session_id,))
-            new_session = self._new_session(session_key,channel,author_id)
+            insert_session_facts(conn,closed)
+            new_session = self._new_session(session_key, channel, author_id, scope)
             self._upsert_session(conn,new_session,scope)
-            if self._review_scheduler is not None:
-                self._review_scheduler.flush_scope(conn, scope.storage_key, trigger_type='reset')
+            self._memory_committer.on_session_reset(conn, closed, scope=scope)
             return SessionReset(closed_session=closed,new_session=new_session)
 
     def archive(self, session_id):
         with self.db.write() as conn:
-            session = self._load_session(conn,session_id)
-            if session is None:
+            if conn.execute('SELECT 1 FROM sessions WHERE session_id=?', (session_id,)).fetchone() is None:
                 return False
-            now = milliseconds()
-            payload = session.model_copy(update={'status':'completed','updated_at':now/1000}).model_dump_json(exclude={'messages','tool_calls'})
-            conn.execute("UPDATE sessions SET is_current=0,status='completed',updated_at=?,session_json=? "
-                         "WHERE session_id=?",(now,payload,session_id))
+            conn.execute('UPDATE sessions SET is_current=0,status=?,updated_at=? WHERE session_id=?',
+                         ('completed', milliseconds(), session_id))
             return True
 
     def diagnostics(self):
@@ -185,11 +155,12 @@ class SqliteSessionStore:
             rows = conn.execute('SELECT s.session_key,s.session_id,s.channel,s.author_id,s.last_active_at,'
                 '(SELECT COUNT(*) FROM messages m WHERE m.session_id=s.session_id) FROM sessions s '
                 'WHERE s.is_current=1 ORDER BY s.last_active_at DESC').fetchall()
-        return [dict(session_key=r[0],session_id=r[1],channel=r[2],author_id=r[3],
-                     last_active_at=r[4]/1000,message_count=r[5]) for r in rows]
+        return [dict(session_key=r[0],session_id=r[1],channel=r[2],author_id=r[3] or '',
+                     last_active_at=r[4],message_count=r[5]) for r in rows]
 
-    def list_debug_sessions(self, *, scope_key=None, limit=100):
+    def list_debug_sessions(self, *, scope_key=None, limit=None):
         """Return active and archived sessions for the read-only debug UI."""
+        limit = self.db.config.debug_session_default_limit if limit is None else limit
         where = 'WHERE s.scope_key=?' if scope_key else ''
         args = (scope_key,) if scope_key else ()
         with self.db.read() as conn:
@@ -197,9 +168,9 @@ class SqliteSessionStore:
                 's.created_at,s.updated_at,s.last_active_at,'
                 '(SELECT COUNT(*) FROM turns t WHERE t.session_id=s.session_id),'
                 '(SELECT COUNT(*) FROM messages m WHERE m.session_id=s.session_id) FROM sessions s '+where+
-                ' ORDER BY s.last_active_at DESC,s.session_id DESC LIMIT ?',(*args,min(500,max(1,limit)))).fetchall()
-        return [dict(session_id=r[0],session_key=r[1],status=r[2],channel=r[3],author_id=r[4],
-                     created_at=r[5]/1000,updated_at=r[6]/1000,last_active_at=r[7]/1000,
+                ' ORDER BY s.last_active_at DESC,s.session_id DESC LIMIT ?',(*args,min(self.db.config.debug_session_limit,max(1,limit)))).fetchall()
+        return [dict(session_id=r[0],session_key=r[1],status=r[2],channel=r[3],author_id=r[4] or '',
+                     created_at=r[5],updated_at=r[6],last_active_at=r[7],
                      turn_count=r[8],message_count=r[9]) for r in rows]
 
     @staticmethod
@@ -208,24 +179,107 @@ class SqliteSessionStore:
                                 (session.session_id,)).fetchone()
         if previous and previous != (scope.storage_key,session.session_key):
             raise SessionIntegrityError('已有 Session 的 scope 或 route 不可更改')
-        payload = json.dumps(session.model_dump(mode='json',exclude={'messages','tool_calls'}),ensure_ascii=False)
-        conn.execute('INSERT INTO sessions (session_id,session_key,scope_kind,scope_key,organization_id,'
-            'tenant_id,user_id,project_id,status,channel,author_id,created_at,updated_at,last_active_at,session_json) '
+        conn.execute(
+            'INSERT INTO sessions (session_id,session_key,is_current,scope_key,organization_id,tenant_id,user_id,'
+            'project_id,channel,author_id,status,created_at,updated_at,last_active_at,last_input_tokens) '
             'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET '
+            'is_current=excluded.is_current,channel=excluded.channel,author_id=excluded.author_id,'
             'status=excluded.status,updated_at=excluded.updated_at,last_active_at=excluded.last_active_at,'
-            'session_json=excluded.session_json',
-            (session.session_id,session.session_key,scope.scope_kind,scope.storage_key,scope.organization_id,
-             scope.tenant_id,scope.user_id,scope.project_id,session.status,session.channel,session.author_id,
-             milliseconds(session.created_at),milliseconds(session.updated_at),milliseconds(session.last_active_at),payload))
+            'last_input_tokens=excluded.last_input_tokens,'
+            'organization_id=coalesce(sessions.organization_id,excluded.organization_id),'
+            'tenant_id=coalesce(sessions.tenant_id,excluded.tenant_id),'
+            'user_id=coalesce(sessions.user_id,excluded.user_id),'
+            'project_id=coalesce(sessions.project_id,excluded.project_id)',
+            (session.session_id, session.session_key, int(session.is_current), scope.storage_key,
+             scope.organization_id, scope.tenant_id, scope.user_id, scope.project_id,
+             session.channel, session.author_id, session.status, session.created_at, session.updated_at,
+             session.last_active_at, session.last_input_tokens))
 
     @staticmethod
     def _load_session(conn, session_id):
-        row = conn.execute('SELECT session_json FROM sessions WHERE session_id=?',(session_id,)).fetchone()
+        row = conn.execute(
+            f'SELECT {",".join(_SESSION_COLUMNS)} FROM sessions WHERE session_id=?', (session_id,)
+        ).fetchone()
         if row is None:
             return None
-        payload = json.loads(row[0])
-        messages = [Message.model_validate_json(item[0]) for item in conn.execute(
-            'SELECT message_json FROM messages WHERE session_id=? ORDER BY seq_id',(session_id,))]
-        tool_calls = [ToolCall.model_validate_json(item[0]) for item in conn.execute(
-            'SELECT tool_call_json FROM tool_calls WHERE session_id=? ORDER BY created_at,tool_call_id',(session_id,))]
-        return Session(**payload,messages=messages,tool_calls=tool_calls)
+        data = dict(zip(_SESSION_COLUMNS, row))
+        data['is_current'] = bool(data['is_current'])
+        columns = ",".join(TOOL_CALL_COLUMNS)
+        tool_calls = [load_stored_tool_call(item) for item in conn.execute(
+            f'SELECT {columns} FROM tool_calls WHERE session_id=? ORDER BY created_at,tool_call_id', (session_id,))]
+        return Session(**data, messages=load_messages(conn, session_id=session_id), tool_calls=tool_calls,
+                       context_anchor=_load_anchor(conn, session_id), context_verdicts=_load_verdicts(conn, session_id))
+
+
+def apply_persisted_context(conn, session):
+    """把 Anchor 和定案从各自的表填回内存会话。表不存在或没有行时保持原值。"""
+    anchor = _load_anchor(conn, session.session_id)
+    if anchor is not None:
+        session.context_anchor = anchor
+    verdicts = _load_verdicts(conn, session.session_id)
+    if verdicts:
+        session.context_verdicts = verdicts
+
+
+def _save_context(conn, session):
+    anchor = session.context_anchor
+    if isinstance(anchor, dict):
+        try:
+            anchor = Anchor.model_validate(anchor)
+        except (TypeError, ValueError, ValidationError):
+            anchor = False
+    if isinstance(anchor, Anchor):
+        dumped = anchor.model_dump(mode='json')
+        conn.execute(
+            'INSERT INTO session_anchors (session_id,anchor_id,version,covered_start_seq,covered_end_seq,'
+            'covered_start_message_id,covered_end_message_id,covered_turn_count,source_digest,facts_json) '
+            'VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET '
+            'anchor_id=excluded.anchor_id,version=excluded.version,'
+            'covered_start_seq=excluded.covered_start_seq,covered_end_seq=excluded.covered_end_seq,'
+            'covered_start_message_id=excluded.covered_start_message_id,'
+            'covered_end_message_id=excluded.covered_end_message_id,'
+            'covered_turn_count=excluded.covered_turn_count,source_digest=excluded.source_digest,'
+            'facts_json=excluded.facts_json',
+            (session.session_id, anchor.anchor_id, anchor.version, anchor.covered_start_seq,
+             anchor.covered_end_seq, anchor.covered_start_message_id, anchor.covered_end_message_id,
+             anchor.covered_turn_count, anchor.source_digest,
+             json.dumps({slot: dumped[slot] for slot in _ANCHOR_SLOTS}, ensure_ascii=False)))
+    elif anchor is None:
+        conn.execute('DELETE FROM session_anchors WHERE session_id=?', (session.session_id,))
+    conn.execute('DELETE FROM admission_verdicts WHERE session_id=?', (session.session_id,))
+    rows = []
+    for key, verdict in session.context_verdicts.items():
+        if not isinstance(verdict, AdmissionVerdict):
+            try:
+                verdict = AdmissionVerdict.model_validate(verdict)
+            except (TypeError, ValueError, ValidationError):
+                continue
+        if verdict.message_id != key:
+            continue
+        rows.append((session.session_id, verdict.message_id, verdict.tool_call_id, verdict.action,
+                     verdict.score, verdict.source, verdict.reason, verdict.kind, verdict.still_needed,
+                     int(verdict.missed)))
+    if rows:
+        conn.executemany(
+            'INSERT INTO admission_verdicts (session_id,message_id,tool_call_id,action,score,source,'
+            'reason,kind,still_needed,missed) VALUES (?,?,?,?,?,?,?,?,?,?)', rows)
+
+
+def _load_anchor(conn, session_id):
+    row = conn.execute(
+        'SELECT anchor_id,version,covered_start_seq,covered_end_seq,covered_start_message_id,'
+        'covered_end_message_id,covered_turn_count,source_digest,facts_json '
+        'FROM session_anchors WHERE session_id=?', (session_id,)).fetchone()
+    if row is None:
+        return None
+    return dict(anchor_id=row[0], version=row[1], session_id=session_id, covered_start_seq=row[2],
+                covered_end_seq=row[3], covered_start_message_id=row[4], covered_end_message_id=row[5],
+                covered_turn_count=row[6], source_digest=row[7], **json.loads(row[8]))
+
+
+def _load_verdicts(conn, session_id):
+    rows = conn.execute(
+        'SELECT message_id,tool_call_id,action,score,source,reason,kind,still_needed,missed '
+        'FROM admission_verdicts WHERE session_id=?', (session_id,)).fetchall()
+    return {row[0]: dict(message_id=row[0], tool_call_id=row[1], action=row[2], score=row[3], source=row[4],
+                         reason=row[5], kind=row[6], still_needed=row[7], missed=bool(row[8])) for row in rows}

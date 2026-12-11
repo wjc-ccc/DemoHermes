@@ -1,10 +1,13 @@
 import { createApp, nextTick } from 'vue'
 import { createPinia } from 'pinia'
 import { afterEach, expect, test, vi } from 'vitest'
-import TablesView from '../src/views/TablesView.vue'
+import ObserveView from '../src/views/ObserveView.vue'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { listTraceModules } from '../src/api/traces'
 import { getTableRows, listTables } from '../src/api/tables'
 import config from '../src/config'
 
+vi.mock('../src/api/traces', () => ({ listTraceModules: vi.fn(), listTraces: vi.fn() }))
 vi.mock('../src/api/tables', () => ({ listTables: vi.fn(), getTableRows: vi.fn() }))
 afterEach(() => { document.body.innerHTML = ''; vi.clearAllMocks() })
 
@@ -14,7 +17,8 @@ test('column choice filters the whole table and leaves time columns plain', asyn
     { name: 'created_at', type: 'INTEGER', pk: false, notnull: true },
   ]
   vi.mocked(listTables).mockResolvedValue({ ok: true, status: 200, error: null, data: {
-    databases: [{ name: 'agent', tables: [{ name: 'items', columns }] }],
+    modules: [{ id: 'memory', label: '长期记忆', order: 0, traces: [] }], field_groups: ['Content', 'Timestamps'],
+    databases: [{ name: 'agent', tables: [{ name: 'items', module_id: 'memory', columns }] }],
   } })
   vi.mocked(getTableRows).mockImplementation(async (_database, _table, limit, offset, filters) => ({
     ok: true, status: 200, error: null,
@@ -29,13 +33,16 @@ test('column choice filters the whole table and leaves time columns plain', asyn
 
   const host = document.createElement('div')
   document.body.append(host)
-  const app = createApp(TablesView)
-  app.use(createPinia())
+  vi.mocked(listTraceModules).mockResolvedValue({ ok: true, status: 200, error: null, data: { modules: [] } })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/observe/:module?', component: ObserveView }] })
+  await router.push('/observe/memory'); await router.isReady()
+  const app = createApp(ObserveView)
+  app.use(createPinia()); app.use(router)
   app.mount(host)
-  await vi.waitFor(() => expect(host.querySelector('select[aria-label="筛选 category"]')).not.toBeNull())
-  expect(host.querySelector('select[aria-label="筛选 created_at"]')).toBeNull()
+  await vi.waitFor(() => expect(host.querySelector('select[aria-label="Filter category"]')).not.toBeNull())
+  expect(host.querySelector('select[aria-label="Filter created_at"]')).toBeNull()
 
-  const select = host.querySelector<HTMLSelectElement>('select[aria-label="筛选 category"]')!
+  const select = host.querySelector<HTMLSelectElement>('select[aria-label="Filter category"]')!
   select.value = '"a"'
   select.dispatchEvent(new Event('change', { bubbles: true }))
   await vi.waitFor(() => expect(getTableRows).toHaveBeenLastCalledWith(

@@ -1,20 +1,19 @@
 from agent.types.runtime import RuntimeConfig
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from agent.core.action.bootstrap import build_action_runtime
+from agent.core.tools.module import Tools
 from agent.types.action.config import ActionConfig
 from agent.types.action.policy import Toolset
 from agent.core.action.storage.migrations import schema_directory
-from tests.loop_fakes import make_loop
+from tests.agent_fakes import make_agent, run_agent_turn, ToolSet
 from agent.types.conversation import Session, Message
 from agent.types.channel import InboundEvent, SessionSource
-from agent.types.memory.scope import MemoryScope
+from agent.types.memory.scope import IdentityScope
 from agent.types.action.policy import AssemblyPolicy
 from agent.core.runtime import build_runtime
 from agent.types.model import ModelResponse, ToolCallRequest
 from agent.core.storage.sqlite.runtime_storage import RuntimeStorage
 from agent.core.tools.calculator_tools import CalculatorTool
-from agent.core.tools.registry import ToolRegistry
 
 
 class CalculatorModel:
@@ -33,19 +32,21 @@ class CalculatorModel:
 
 def test_loop_uses_action_and_explicit_empty_toolset(tmp_path):
     storage = RuntimeStorage.open(tmp_path / "agent.db", extra_schema_dirs=(schema_directory(),))
-    registry = ToolRegistry()
-    registry.register(CalculatorTool())
+    registry = ToolSet(CalculatorTool())
     config = ActionConfig(toolsets=(Toolset(tools=("calculator",)), Toolset(name="empty")))
-    runtime = build_action_runtime(storage, registry, config=config)
+    tools = Tools(database=storage.db, action_config=config)
+    tools.load(registry)
+    tools.prepare()
+    runtime = tools.action
     model = CalculatorModel()
-    loop = make_loop(model=model, tools=registry, action=runtime)
+    agent = make_agent(model=model, tools=registry, action=runtime)
     try:
         session = Session(author_id="u")
-        assert loop.run_turn(session, Message(role="user", content_text="计算")).completed
+        assert run_agent_turn(agent, session, Message(role="user", content_text="计算")).completed
         assert session.tool_calls[0].action_evidence.effect_state == "succeeded"
         assert len(runtime.ledger.attempts()) == 1
         model.tools_seen.clear()
-        loop.run_turn(Session(), Message(role="user", content_text="空工具"),
+        run_agent_turn(agent, Session(), Message(role="user", content_text="空工具"),
                       assembly_policy=AssemblyPolicy(toolset="empty"))
         assert model.tools_seen == [None]
     finally:
@@ -61,7 +62,7 @@ def test_enabled_gateway_without_memory_still_persists_ledger(tmp_path):
     try:
         reply = runtime.gateway.ask(InboundEvent(text="计算", source=SessionSource(user_id="u")), timeout=10)
         assert reply.text == "16" and "error" not in reply.metadata
-        assert len(runtime.action.ledger.list()) == 1
+        assert len(runtime.tools.action.ledger.list()) == 1
     finally:
         runtime.stop()
     assert RuntimeStorage.open(tmp_path / "agent.db").db.path.exists()
@@ -69,13 +70,15 @@ def test_enabled_gateway_without_memory_still_persists_ledger(tmp_path):
 
 def test_two_users_share_loop_without_sharing_action_context(tmp_path):
     storage = RuntimeStorage.open(tmp_path / "agent.db", extra_schema_dirs=(schema_directory(),))
-    registry = ToolRegistry()
-    registry.register(CalculatorTool())
-    runtime = build_action_runtime(storage, registry)
-    loop = make_loop(model=CalculatorModel(), tools=registry, action=runtime)
+    registry = ToolSet(CalculatorTool())
+    tools = Tools(database=storage.db)
+    tools.load(registry)
+    tools.prepare()
+    runtime = tools.action
+    agent = make_agent(model=CalculatorModel(), tools=registry, action=runtime)
     def run(user):
-        return loop.run_turn(Session(author_id=user), Message(role="user", content_text="计算"),
-                             memory_scope=MemoryScope(tenant_id="cli", user_id=user))
+        return run_agent_turn(agent, Session(author_id=user), Message(role="user", content_text="计算"),
+                             memory_scope=IdentityScope(tenant_id="cli", user_id=user))
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
             assert all(result.completed for result in pool.map(run, ("alice", "bob")))

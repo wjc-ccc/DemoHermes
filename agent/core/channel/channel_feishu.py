@@ -44,17 +44,13 @@ class FeishuChannel(BaseChannel):
     env_map = {"app_id": "FEISHU_APP_ID", "app_secret": "FEISHU_APP_SECRET"}
     deps = ("lark_oapi",)
     install_hint = "pip install lark-oapi"
-    prompts = {
-        "dm": "当前通道：飞书私聊。回答简洁即可。",
-        "group": "当前通道：飞书群聊。回答简洁，不要用过多 Markdown 格式。",
-    }
 
     def __init__(self, config: dict | None = None) -> None:
         super().__init__(config)
         self.app_id = str(self.config.get("app_id") or "").strip()
         self.app_secret = str(self.config.get("app_secret") or "").strip()
         self.domain = str(self.config.get("domain") or "feishu").strip()
-        self.require_mention = bool(self.config.get("require_mention", True))
+        self.require_mention = bool(self.config.get("require_mention", self.policy.feishu_require_mention))
         self._bot_open_id = str(self.config.get("bot_open_id") or "").strip()
 
         self._client = None       # lark.Client（REST）
@@ -217,7 +213,7 @@ class FeishuChannel(BaseChannel):
                 user_id=str(raw.get("user_id", "")),
                 reply_to_message_id=raw.get("message_id") or None,
             ),
-            channel_prompt=self.prompts[raw["chat_type"]],
+            ephemeral_prompt=self.prompts[raw["chat_type"]],
         )
 
     def _load_attachment(self, raw: dict, _index: int) -> ContentPart:
@@ -243,7 +239,7 @@ class FeishuChannel(BaseChannel):
             raise RuntimeError(f"飞书资源接口失败 code={response.code}")
         headers = getattr(getattr(response, "raw", None), "headers", {}) or {}
         return save_media_bytes(
-            response.file.read(),
+            response.file.read(), config=self.policy.media,
             channel=self.name,
             file_name=str(resource.get("file_name") or response.file_name or ""),
             mime_type=str(headers.get("Content-Type") or ""),

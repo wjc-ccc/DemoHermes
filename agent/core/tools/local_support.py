@@ -13,13 +13,7 @@ import threading
 from pathlib import Path
 
 
-IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tif", ".tiff"}
-READ_PAGE_LINES = 2000
-GLOB_LIMIT = 100
-BASH_INLINE_CHARS = 30000
-BASH_PREVIEW_CHARS = 2000
-BASH_DEFAULT_TIMEOUT_MS = 120_000
-BASH_MAX_TIMEOUT_MS = 600_000
+from agent.types.bash_tools import BashConfig
 CWD_MARKER = "__AGENT_CWD__"
 
 _lock = threading.Lock()
@@ -68,15 +62,15 @@ def track_background(task_id: str, process: subprocess.Popen) -> None:
         _background[task_id] = process
 
 
-def stop_background() -> None:
+def stop_background(*, config: BashConfig | None = None) -> None:
     with _lock:
         processes = list(_background.values())
         _background.clear()
     for process in processes:
-        _stop_process(process)
+        _stop_process(process, config=config)
 
 
-def _stop_process(process: subprocess.Popen) -> None:
+def _stop_process(process: subprocess.Popen, *, config: BashConfig | None = None) -> None:
     if process.poll() is not None:
         return
     if os.name == "nt":
@@ -88,7 +82,7 @@ def _stop_process(process: subprocess.Popen) -> None:
     else:
         process.kill()
     try:
-        process.wait(timeout=5)
+        process.wait(timeout=(config or BashConfig()).stop_timeout)
     except subprocess.TimeoutExpired:
         process.kill()
 

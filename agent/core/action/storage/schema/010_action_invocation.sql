@@ -1,0 +1,1 @@
+-- 单次数据迁移由 action/storage/invocation_migration.py 在同一迁移事务中执行。

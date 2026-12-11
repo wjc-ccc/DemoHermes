@@ -57,13 +57,8 @@ class ChainRunner:
                     if failure:
                         prompt += "\n上一段验收未通过：" + failure
                     result = run_step(step, segment, prompt, policy)
-                    if not isinstance(result, TurnResult):
-                        metadata = result.metadata
-                        result = TurnResult(final_text=result.text, turn_id=metadata.get("turn_id", ""),
-                            session_id=metadata.get("session_id", ""), completed=not (metadata.get("error") or metadata.get("persistence_error")),
-                            error=metadata.get("error") or metadata.get("persistence_error"))
-                    if not result.completed:
-                        return produced, result.error or "turn_not_completed"
+                    if not result.completed or result.persistence_error:
+                        return produced, result.persistence_error or result.error or "turn_not_completed"
                     try:
                         body = runtime.gates.parse(result.final_text or "", segment)
                         syntax_error = None

@@ -11,6 +11,8 @@ export function formatClock(tsSeconds?: number): string {
   return new Date(ms).toLocaleTimeString('zh-CN', { hour12: false })
 }
 
+export const formatDuration = (value: number | null) => value == null ? '耗时未知' : value >= 1000 ? `${(value / 1000).toFixed(2)} s` : `${value} ms`
+
 function isTimeColumn(column: string) {
   return column === 'at' || column.endsWith('_at')
 }

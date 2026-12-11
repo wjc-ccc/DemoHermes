@@ -1,0 +1,77 @@
+{
+  "model": "gpt-4.1-mini",
+  "instructions": "You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n# Harness\n- Responses are rendered as GitHub-flavored Markdown.\n- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\n- Prefer parallelizing independent tool calls.\n\n\n# Communication\n- Use clear file paths when referring to files.\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\n\n# Working in codebases\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\n\nInstructions from: /workspace/demo/AGENTS.md\n项目使用 Python。\n回复使用中文。\n不要修改生成文件。\n\nToday's date: Wed Oct 21 2026\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /workspace/demo\n  Workspace root folder: /workspace/demo\n  Is directory a git repo: yes\n  Platform: linux\n  Prefer /tmp/opencode-demo over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>",
+  "input": [
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "帮我看看这个项目怎么启动。"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "name": "read",
+      "description": "Read a path or resource.",
+      "strict": false,
+      "parameters": {
+        "type": "object",
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "reference": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "limit": {
+                "type": "integer",
+                "maximum": 2000
+              }
+            },
+            "required": [
+              "path"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "resource": {
+                "type": "string"
+              },
+              "limit": {
+                "type": "integer",
+                "maximum": 51200
+              }
+            },
+            "required": [
+              "resource"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "store": false,
+  "include": [
+    "reasoning.encrypted_content"
+  ],
+  "stream": true,
+  "max_output_tokens": 4096,
+  "prompt_cache_key": "demo-context-example"
+}
+

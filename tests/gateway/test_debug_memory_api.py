@@ -1,5 +1,6 @@
 """Debug memory HTTP API — flag 关 404，开则只读当前 frontier 身份。"""
 from __future__ import annotations
+from tests.agent_fakes import make_gateway, SnapshotMemory
 
 import json
 from http.client import HTTPConnection
@@ -9,9 +10,9 @@ import pytest
 
 from agent.core.storage.sqlite.runtime_storage import RuntimeStorage
 from agent.core.channel.channel_frontier import FrontierChannel
-from tests.loop_fakes import make_loop
+from tests.agent_fakes import make_agent
 from agent.core.memory.memory_context_loader import MemoryContextLoader
-from agent.types.memory.scope import MemoryScope
+from agent.types.memory.scope import IdentityScope
 from agent.core.memory.memory_scope import build_memory_scope, ensure_scope_dir
 from agent.types.memory.source import TurnRecord
 from agent.types.conversation import Message
@@ -37,15 +38,10 @@ def _turn(session, scope):
     return TurnRecord(
         turn_id="t-debug",
         session_id=session.session_id,
-        scope=scope,
         user_message_id=session.messages[-1].message_id,
-        assistant_message_ids=(),
-        tool_call_ids=(),
-        started_at=1000.0,
-        finished_at=1001.0,
-        completed=True,
-        interrupted=False,
-        error=None,
+        started_at=1000,
+        finished_at=1001,
+        status="completed",
     )
 
 
@@ -66,7 +62,7 @@ def memory_stack(tmp_path):
     session = store.get_or_create(
         session_key, scope=scope, channel="frontier", author_id="web-user"
     )
-    session.add_message(Message(role="user", content_text="debug-me"))
+    session.add_message(Message(role="user", content_text="debug-me", turn_id="t-debug"))
     store.commit_turn(session, _turn(session, scope), scope=scope)
     return {
         "store": store,
@@ -86,10 +82,10 @@ class _StubModel:
 
 
 def _gateway(memory_stack) -> Gateway:
-    gateway = Gateway(
-        loop=make_loop(model=_StubModel()),
+    gateway = make_gateway(
+        agent=make_agent(model=_StubModel()),
         store=memory_stack["store"],
-        memory_context=memory_stack["memory_context"],
+        memory=SnapshotMemory(memory_stack["memory_context"]),
     )
     gateway.register_channel(FrontierChannel())
     return gateway
@@ -98,7 +94,10 @@ def _gateway(memory_stack) -> Gateway:
 def _start_server(gateway, *, enable_memory_debug: bool, **options):
     port = _free_port()
     server = FrontierHttpServer(
-        gateway, port=port, enable_memory_debug=enable_memory_debug, **options
+        gateway, port=port, enable_memory_debug=enable_memory_debug,
+        storage=RuntimeStorage.open(gateway.agent.store.db.path),
+        memory=gateway.agent.memory, perception_trace=gateway.agent.trace.perception,
+        request_contexts=gateway.agent.request_contexts, **options
     )
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -140,33 +139,36 @@ def test_perception_context_persists_iterations_and_obeys_debug_auth(memory_stac
     result = result.model_copy(update={"messages": [{"role": "user", "content": text}]})
     trace.record(result, iteration=2)
     tools = [{"function": {"name": "test_tool", "description": "完整定义"}}]
-    trace.record_request("t-full", 2, tools)
-    trace.record_failure("t-full", 3, "context_budget_exceeded")
-    turn = _turn(session, memory_stack["scope"]).model_copy(update={
-        "turn_id": "t-full", "perception_trace": trace.get("t-full").model_dump(mode="json")})
-    memory_stack["store"].commit_turn(session, turn, scope=memory_stack["scope"])
-    # 使用新 Gateway 的空进程窗口，验证实际读取的是持久化全文。
+    trace.record_failure("t-full", 3, "context_build_failed")
+    turn = _turn(session, memory_stack["scope"]).model_copy(update={"turn_id": "t-full"})
+    memory_stack["store"].commit_turn(
+        session, turn, scope=memory_stack["scope"], perception=trace.get("t-full"))
+    # 新 Gateway 读取持久化摘要。
     gateway = _gateway(memory_stack)
-    gateway.loop.trace.perception = PerceptionTrace()
+    gateway.agent.trace.perception = PerceptionTrace()
     server, port = _start_server(gateway, enable_memory_debug=True, api_token="test-token")
     try:
         path = "/api/debug/memory/trace?turn_id=t-full&iteration=2"
         assert _get(port, path)[0] == 401
         status, body, _ = _request(port, "GET", path, headers={"Authorization": "Bearer test-token"})
         assert status == 200
-        assert body["build"]["messages"][0]["content"] == text
-        assert body["build"]["tools"] == tools
+        assert body["build"]["iteration"] == 2 and body["build"]["status"] == "built"
+        assert "metrics" not in body["build"] and body["build"]["error_text"] is None
+        assert body["build"]["cache_hit_rate"] is None
+        assert text not in json.dumps(body, ensure_ascii=False)
+        assert "完整定义" not in json.dumps(body, ensure_ascii=False)
         assert len(body["iterations"]) == 3
         assert "builds" not in body["trace"]
         _, failed, _ = _request(port, "GET", "/api/debug/memory/trace?turn_id=t-full&iteration=3",
                                headers={"Authorization": "Bearer test-token"})
-        assert failed["unavailable_reason"] == "context_build_failed"
-        assert failed["build"]["messages"] is None
+        assert failed["unavailable_reason"] is None
+        assert failed["build"]["status"] == "failed"
+        assert failed["build"]["error_text"] == "context_build_failed"
         assert _request(port, "GET", "/api/debug/memory/trace?turn_id=t-full&iteration=0",
                         headers={"Authorization": "Bearer test-token"})[0] == 400
         _, legacy, _ = _request(port, "GET", "/api/debug/memory/trace?turn_id=t-debug&iteration=1",
                                headers={"Authorization": "Bearer test-token"})
-        assert legacy["unavailable_reason"] == "full_context_not_saved"
+        assert legacy["unavailable_reason"] == "summary_not_saved"
         assert legacy["build"] is None
     finally:
         _stop_server(server)
@@ -214,8 +216,9 @@ def test_debug_context_returns_frozen_snapshot_and_revisions(memory_stack):
             port, "/api/debug/memory/context?chat_id=web&user_id=web-user"
         )
         assert status == 200
-        assert "用户偏好中文" in body["snapshot"]["prompt"]
-        assert body["snapshot"]["revisions"][0]["layer"] == "user"
+        assert body["rendered"][0]["kind"] == "memory_manual"
+        assert "用户偏好中文" in body["rendered"][0]["content"]
+        assert body["snapshot"]["documents"][0]["book"]["layer"] == "user"
     finally:
         _stop_server(server)
 

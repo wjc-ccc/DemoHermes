@@ -6,7 +6,7 @@ ModelRegistry — 模型注册表
     model = registry.get()            # 默认模型（.env 的 MODEL）
     model = registry.get("deepseek")  # 指定 provider
 
-上层（AgentLoop）只通过注册表取模型，不直接 import 具体 provider，
+上层（Agent）只通过注册表取模型，不直接 import 具体 provider，
 这样新增 provider 时只需在这里注册一行，Loop 零改动。
 """
 from __future__ import annotations
@@ -57,7 +57,7 @@ class ModelRegistry:
 
     # ---- 默认注册表 ----
     @classmethod
-    def default(cls) -> "ModelRegistry":
+    def default(cls, *, config=None) -> "ModelRegistry":
         """
         构建项目默认注册表：DeepSeek、Claude、豆包都注册。
 
@@ -74,7 +74,7 @@ class ModelRegistry:
 
         registry = cls()
         provider = os.getenv("MODEL_PROVIDER", "deepseek").strip().lower()
-        registry.register(DeepSeekModel(), as_default=provider not in {"claude", "doubao"})
-        registry.register(ClaudeModel(), as_default=provider == "claude")
-        registry.register(DoubaoModel(), as_default=provider == "doubao")
+        registry.register(DeepSeekModel(config=config), as_default=provider not in {"claude", "doubao"})
+        registry.register(ClaudeModel(config=config), as_default=provider == "claude")
+        registry.register(DoubaoModel(config=config), as_default=provider == "doubao")
         return registry

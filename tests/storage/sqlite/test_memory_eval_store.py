@@ -24,12 +24,12 @@ def _dataset(version="1.0.0", text="我是 Python 后端工程师。"):
 
 def test_two_versions_keep_their_own_history_questions_and_answers_after_reopen(tmp_path):
     path = tmp_path / "agent.db"
-    store = RuntimeStorage.open(path).memory_evals
+    store = RuntimeStorage.open(path).evals
     first, second = _dataset(), _dataset("2.0.0", "我是 Go 后端工程师。")
     assert store.publish(first)
     assert not store.publish(first)
     assert store.publish(second)
-    reopened = RuntimeStorage.open(path).memory_evals
+    reopened = RuntimeStorage.open(path).evals
     assert reopened.get_dataset("memory_behavior", "1.0.0") == first
     assert reopened.get_dataset("memory_behavior", "2.0.0") == second
     assert [row["dataset_version"] for row in reopened.list_datasets("memory_behavior")] == ["1.0.0", "2.0.0"]
@@ -37,7 +37,7 @@ def test_two_versions_keep_their_own_history_questions_and_answers_after_reopen(
 
 def test_published_version_cannot_be_silently_replaced(tmp_path):
     from agent.core.storage.sqlite.memory_eval_store import DatasetVersionConflictError
-    store = RuntimeStorage.open(tmp_path / "agent.db").memory_evals
+    store = RuntimeStorage.open(tmp_path / "agent.db").evals
     first = _dataset()
     store.publish(first)
     with pytest.raises(DatasetVersionConflictError):

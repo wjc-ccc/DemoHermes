@@ -1,10 +1,12 @@
 """只读扫已有 SQLite 文件的表目录与分页行。不建库、不写 WAL。"""
 from __future__ import annotations
 
+from agent.types.observability import ObservabilityConfig
+from agent.types.storage import StorageConfig
 import sqlite3
 from pathlib import Path
 from typing import Mapping
-from .catalog_metadata import TABLES, field_description
+from .catalog_metadata import OBSERVATION_MODULES, FIELD_GROUPS, field_description, field_group, table_metadata
 
 
 class CatalogError(ValueError):
@@ -14,10 +16,9 @@ class CatalogError(ValueError):
 _FILTER_NAMES = {
     "category", "type", "status", "role", "channel", "validity", "operation",
     "decision", "layer", "level", "phase", "direction", "scope_kind",
-    "memory_kind", "source_authority", "provider",
+    "kind", "provider",
     "dataset_id", "dataset_version", "version", "scenario", "difficulty", "target", "question_schema_version",
 }
-_MAX_FILTER_OPTIONS = 40
 
 
 def is_filter_column(name: str) -> bool:
@@ -31,7 +32,7 @@ def list_catalog(databases: Mapping[str, Path]) -> dict:
     for name, path in databases.items():
         tables = _tables(Path(path)) if Path(path).is_file() else []
         result.append({"name": name, "tables": tables})
-    return {"databases": result}
+    return {"modules": OBSERVATION_MODULES, "field_groups": FIELD_GROUPS, "databases": result}
 
 
 def read_table_page(
@@ -42,15 +43,17 @@ def read_table_page(
     limit: int,
     offset: int,
     filters: Mapping[str, object] | None = None,
+    config: ObservabilityConfig | None = None,
 ) -> dict:
-    """按库名和表名分页读取。名字必须先出现在目录里。"""
+    """按记录时间倒序分页读取，最新在前。名字必须先出现在目录里。"""
+    config = config or ObservabilityConfig()
     path = databases.get(database)
     if path is None or not Path(path).is_file():
         raise CatalogError("unknown database")
     columns = _columns(Path(path), table)
     if columns is None:
         raise CatalogError("unknown table")
-    bounded_limit = max(1, min(int(limit), 100))
+    bounded_limit = max(1, min(int(limit), config.max_page_size))
     bounded_offset = max(0, int(offset))
     quoted = _quote(table)
     conn = open_readonly(Path(path))
@@ -63,9 +66,9 @@ def read_table_page(
                 continue
             values = [row[0] for row in conn.execute(
                 f"SELECT DISTINCT {_quote(name)} FROM {quoted} "
-                f"ORDER BY {_quote(name)} LIMIT ?", (_MAX_FILTER_OPTIONS + 1,)
+                f"ORDER BY {_quote(name)} LIMIT ?", (config.max_filter_options + 1,)
             )]
-            if len(values) <= _MAX_FILTER_OPTIONS and values:
+            if len(values) <= config.max_filter_options and values:
                 options[name] = [_cell(value) for value in values]
         selected = dict(filters or {})
         if any(name not in options for name in selected):
@@ -76,8 +79,17 @@ def read_table_page(
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         params = tuple(selected.values())
         total = conn.execute(f"SELECT COUNT(*) FROM {quoted}{where}", params).fetchone()[0]
+        names = {column["name"] for column in columns}
+        if "created_at" in names:
+            order = '"created_at" DESC, rowid DESC'
+        elif "last_active_at" in names:
+            order = '"last_active_at" DESC, rowid DESC'
+        elif "last_loaded_at" in names:
+            order = '"last_loaded_at" DESC, rowid DESC'
+        else:
+            order = "rowid DESC"
         cursor = conn.execute(
-            f"SELECT * FROM {quoted}{where} ORDER BY rowid LIMIT ? OFFSET ?",
+            f"SELECT * FROM {quoted}{where} ORDER BY {order} LIMIT ? OFFSET ?",
             (*params, bounded_limit, bounded_offset),
         )
         names = [item[0] for item in cursor.description]
@@ -112,8 +124,7 @@ def _tables(path: Path) -> list[dict]:
         ]
         return [
             {"name": name, "columns": _columns(path, name, conn),
-             "group": TABLES.get(name, ("其他", ""))[0],
-             "description": TABLES.get(name, ("其他", ""))[1]}
+             **table_metadata(name)}
             for name in names
         ]
     finally:
@@ -143,7 +154,8 @@ def _columns(
             {
                 "name": row[1],
                 "type": row[2] or "",
-                "description": field_description(row[1]),
+                "description": field_description(row[1], table=table),
+                "group": field_group(row[1]),
                 "notnull": bool(row[3]),
                 "pk": bool(row[5]),
             }
@@ -157,7 +169,7 @@ def _columns(
 def open_readonly(path: Path) -> sqlite3.Connection:
     """以只读 URI 打开已有文件。文件不存在时由 SQLite 抛错，不会新建。"""
     uri = path.resolve().as_uri() + "?mode=ro"
-    return sqlite3.connect(uri, uri=True, timeout=5.0)
+    return sqlite3.connect(uri, uri=True, timeout=StorageConfig().timeout_seconds)
 
 
 def _quote(name: str) -> str:

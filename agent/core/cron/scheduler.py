@@ -14,28 +14,27 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Callable
 
-from agent.core.gateway.gateway import SILENT_REPLY
 from agent.core.gateway.session_key import parse_session_key
+from agent.types.prompt import PromptConfig
 from agent.types.channel import InboundEvent, SessionSource
 from .jobs import CronJob, JobStore
-from .mail import MAIL_STATE_FILE
 
 logger = logging.getLogger(__name__)
 
-CRON_PROMPT = "这是定时任务触发的独立执行，没有先前对话。直接完成下面的任务，你的回复会作为提醒发给用户。"
-MAIL_PROMPT = (
-    "这是新邮件触发的独立执行，没有先前对话。判断这封邮件是否值得提醒用户："
-    f"值得就用一两句话说明发件人、要点和需要做什么；不值得就只回复 {SILENT_REPLY}。"
-)
+from agent.types.cron import CronConfig
 
 
 class CronScheduler:
-    def __init__(self, gateway, jobs: JobStore, *, mailbox=None, interval: float = 30.0, clock=time.time) -> None:
+    def __init__(self, gateway, jobs: JobStore, *, fetch_mail: Callable[[Path], list | None] | None = None,
+                 interval: float | None = None, clock=time.time, config: CronConfig | None = None, prompt_config: PromptConfig | None = None) -> None:
+        self.config = config or CronConfig()
+        self.prompts = prompt_config or PromptConfig()
         self._gateway = gateway
         self._jobs = jobs
-        self._mailbox = mailbox
-        self._interval = interval
+        self._fetch_mail = fetch_mail
+        self._interval = self.config.interval if interval is None else interval
         self._clock = clock
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -50,7 +49,7 @@ class CronScheduler:
     def stop(self) -> None:
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=5)
+            self._thread.join(timeout=self.config.shutdown_timeout)
             self._thread = None
 
     def _run(self) -> None:
@@ -72,20 +71,24 @@ class CronScheduler:
         if source is None:
             raise ValueError(f"session_key 无法还原: {job.session_key}")
         if job.kind == "prompt":
-            self._submit(source, job.text, CRON_PROMPT, thread_id=f"cron-{job.job_id}-{uuid.uuid4().hex[:8]}")
+            self._submit(source, job.text, self.prompts.cron_prompt, thread_id=f"cron-{job.job_id}-{uuid.uuid4().hex[:8]}")
             return
-        if self._mailbox is None:
-            logger.warning("未配置网易邮箱凭据，跳过邮件任务 job=%s", job.job_id)
+        mails = self._fetch_mail(directory) if self._fetch_mail is not None else None
+        if mails is None:
+            logger.warning("该用户未绑定邮箱，跳过邮件任务 job=%s dir=%s", job.job_id, directory.name)
             return
-        prompt = MAIL_PROMPT + (f"\n用户对邮件提醒的要求：{job.text}" if job.text else "")
-        for mail in self._mailbox.fetch_new(directory / MAIL_STATE_FILE):
+        prompt = self.prompts.mail_prompt + (f"\n用户对邮件提醒的要求：{job.text}" if job.text else "")
+        for mail in mails:
             self._submit(source, mail.render(), prompt,
-                         thread_id=f"mail-{mail.uid}-{uuid.uuid4().hex[:8]}", content=mail.attachments)
+                         thread_id=f"mail-{mail.uid}-{uuid.uuid4().hex[:8]}", content=mail.attachments,
+                         metadata={"toolset": self.config.notify_toolset})
 
-    def _submit(self, source: SessionSource, text: str, prompt: str, *, thread_id: str, content=()) -> None:
+    def _submit(self, source: SessionSource, text: str, prompt: str, *, thread_id: str,
+                content=(), metadata=None) -> None:
         self._gateway.submit(InboundEvent(
             text=text,
             content=list(content),
             source=source.model_copy(update={"thread_id": thread_id, "reply_to_message_id": None}),
-            channel_prompt=prompt,
+            ephemeral_prompt=prompt,
+            metadata=metadata or {},
         ))

@@ -1,18 +1,21 @@
 """已落库 trace 的只读适配器。页面只认识这一种形状，加模式只注册适配器。"""
 from __future__ import annotations
+from agent.types.observability import ObservabilityConfig
 
 import json
 from pathlib import Path
 from typing import Mapping
 
-from ..storage.sqlite.catalog import CatalogError, open_readonly
-from ..storage.sqlite.trace_store import SqliteTraceStore
-from ..storage.sqlite.database import Database
+from agent.types.perception.trace import perception_summary
 
-_PERCEPTION_NOTE = (
-    "单轮指标已写入 turns.turn_json。"
-    "滚动窗口（p95 / p99 / P3 命中率）只在当前进程，重启后丢失。"
-)
+from ..storage.sqlite.catalog import CatalogError, open_readonly
+from ..storage.sqlite.perception_trace_store import SUMMARY_COLUMNS
+from .memory_trace_queries import read_traces, TRACE_COLUMNS, TRACE_GROUPS, status_options
+from .trace_contract import COMMON_TRACE_COLUMNS
+from ..storage.sqlite.catalog_metadata import field_description
+
+_PERCEPTION_NOTE = "列表展示质量摘要与 API 真实用量；构建、调用及完整输入保存在同一条轨迹中，点击详情后按需读取。"
+
 
 
 def list_modules() -> dict:
@@ -37,27 +40,32 @@ def list_traces(
     limit: int,
     offset: int,
     filters: Mapping[str, object] | None = None,
+    config: ObservabilityConfig | None = None,
 ) -> dict:
+    config = config or ObservabilityConfig()
     spec = next((item for item in _MODULES if item["module"] == module), None)
     if spec is None:
         raise CatalogError("unknown module")
-    bounded = max(1, min(int(limit), 100))
+    bounded = max(1, min(int(limit), config.max_page_size))
     start = max(0, int(offset))
     options = _trace_filter_options(databases, module, session_id)
     selected = dict(filters or {})
-    if any(name not in options for name in selected):
+    free_filters = {"turn_id", "session_id"} if module == "memory" else set()
+    if any(name not in options and name not in free_filters for name in selected):
         raise CatalogError("unknown filter column")
-    if any(value not in options[name] for name, value in selected.items()):
+    if any(not isinstance(value, (str, int, float, bool, type(None))) for value in selected.values()):
+        raise CatalogError("invalid filter value")
+    if any(value not in options[name] for name, value in selected.items() if name in options):
         raise CatalogError("unknown filter value")
     columns, rows, total = spec["read"](
         databases, session_id=session_id or None, limit=bounded, offset=start,
-        filters=selected,
+        filters=selected, config=config,
     )
     return {
         "module": spec["module"],
         "persisted": spec["persisted"],
         "note": spec["note"],
-        "columns": [{"name": name} for name in columns],
+        "columns": [{"name": name, "group": _trace_column_group(name) if module == "perception" else TRACE_GROUPS.get(name, "Memory operations"), "description": field_description(name, table="memory_traces") if module == "memory" else name} for name in columns],
         "filter_options": options,
         "rows": rows,
         "total": total,
@@ -67,45 +75,15 @@ def list_traces(
 
 
 _PERCEPTION_COLUMNS = (
-    "trace_id",
-    "session_id",
-    "turn_id",
-    "context",
-    "context_iterations",
-    "created_at",
-    "conversation",
-    "budget",
-    "tokens_used",
-    "budget_usage",
-    "message_count",
-    "total_chars",
-    "dropped_count",
-    "deferred_count",
-    "compressed_count",
-    "p0_dropped_count",
-    "p1_dropped_count",
-    "protected_error_missing_count",
-    "p3_exposed_count",
-    "p0_over_share",
-    "anchor_status",
-    "records",
-    "exposed_refs",
-    "p3_hit_refs",
+    *COMMON_TRACE_COLUMNS, "build_count",
+    "build_duration_ms", "protected_error_missing_count", "admission_projected_count", "admission_missed_count",
+    "readback_miss_rate", "admission_candidates", "admission_judged_count", "admission_judge_failures",
+    "admission_judge_latency_ms", "admission_rule_count", "admission_trimmed_count", "admission_deferred_count",
+    "anchor_status", "anchor_covered_turns", "anchor_builder_attempts", "anchor_error_code",
+    "input_token_count", "output_token_count", "cache_hit_rate", "anchor_input_tokens", "anchor_output_tokens",
 )
 
-_MEMORY_COLUMNS = (
-    "trace_id",
-    "session_id",
-    "turn_id",
-    "task_id",
-    "job_id",
-    "operation",
-    "validator_version",
-    "latency_ms",
-    "created_at",
-    "conversation",
-    "items",
-)
+_MEMORY_COLUMNS = TRACE_COLUMNS
 
 
 def _trace_filter_options(
@@ -117,22 +95,15 @@ def _trace_filter_options(
     conn = open_readonly(path)
     try:
         if module == "memory":
-            if not _has_table(conn, "traces"):
+            if not _has_table(conn, "memory_traces"):
                 return {}
-            values = [row[0] for row in conn.execute(
-                "SELECT DISTINCT operation FROM traces WHERE module='memory' "
-                "AND (? IS NULL OR session_id=?) ORDER BY operation LIMIT 41",
-                (session_id, session_id),
-            )]
-            return {"operation": values} if 0 < len(values) <= 40 else {}
-        if not _has_table(conn, "turns"):
+            return {"status": status_options(path,session_id)}
+        if not _has_table(conn, "perception_traces"):
             return {}
-        expression = "json_extract(turn_json,'$.perception_trace.metrics.anchor_status')"
         values = [row[0] for row in conn.execute(
-            f"SELECT DISTINCT {expression} FROM turns WHERE "
-            "(? IS NULL OR session_id=?) AND "
-            "json_type(turn_json,'$.perception_trace')='object' AND "
-            f"{expression} IS NOT NULL ORDER BY {expression} LIMIT 41",
+            "SELECT DISTINCT anchor_status FROM perception_traces "
+            "WHERE (? IS NULL OR session_id=?) AND session_id IS NOT NULL AND build_count>0 "
+            "AND anchor_status IS NOT NULL ORDER BY anchor_status LIMIT 41",
             (session_id, session_id),
         )]
         return {"anchor_status": values} if 0 < len(values) <= 40 else {}
@@ -142,133 +113,54 @@ def _trace_filter_options(
 
 def _read_perception(
     databases: Mapping[str, Path], *, session_id: str | None, limit: int, offset: int,
-    filters: Mapping[str, object],
-) -> tuple[list[str], list[dict]]:
+    filters: Mapping[str, object], config=None,
+) -> tuple[list[str], list[dict], int]:
     path = _memory_file(databases)
     if path is None:
         return list(_PERCEPTION_COLUMNS), [], 0
     conn = open_readonly(path)
     try:
-        if not _has_table(conn, "turns"):
+        if not _has_table(conn, "perception_traces"):
             return list(_PERCEPTION_COLUMNS), [], 0
         conn.execute("BEGIN")
-        where = " WHERE (? IS NULL OR session_id=?) AND json_type(turn_json,'$.perception_trace')='object'"
+        where = " WHERE (? IS NULL OR session_id=?) AND session_id IS NOT NULL AND build_count>0"
         params: tuple[object, ...] = (session_id, session_id)
         if "anchor_status" in filters:
-            where += " AND json_extract(turn_json,'$.perception_trace.metrics.anchor_status') IS ?"
+            where += " AND anchor_status IS ?"
             params += (filters["anchor_status"],)
-        total = conn.execute("SELECT COUNT(*) FROM turns"+where, params).fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) FROM perception_traces" + where, params).fetchone()[0]
+        names = ("trace_id", "session_id", "turn_id", "created_at", *SUMMARY_COLUMNS)
         stored = conn.execute(
-            "SELECT turn_id, session_id, created_at, turn_json FROM turns "
-            + where + " ORDER BY created_at DESC,turn_id DESC LIMIT ? OFFSET ?",
-            (*params, limit, offset),
+            "SELECT " + ",".join(names) + " FROM perception_traces" + where
+            + " ORDER BY created_at DESC,turn_id DESC LIMIT ? OFFSET ?", (*params, limit, offset),
         ).fetchall()
-        matched = []
-        for turn_id, row_session_id, created_at, turn_json in stored:
-            trace = _perception_payload(turn_json)
-            if trace is not None:
-                matched.append((turn_id, row_session_id, created_at, trace))
-        talks = _conversations(conn, [item[0] for item in matched])
+        rows = [dict(zip(names, row), details="查看质量摘要") for row in stored]
+        for row in rows:
+            row["created_at"] = str(row["created_at"]) if row["created_at"] is not None else None
     finally:
         conn.close()
-    rows = [
-        _perception_row(turn_id, row_session_id, created_at, trace, talks.get(turn_id, ""))
-        for turn_id, row_session_id, created_at, trace in matched
-    ]
     return _columns(_PERCEPTION_COLUMNS, rows), rows, total
 
 
 def _read_memory(
     databases: Mapping[str, Path], *, session_id: str | None, limit: int, offset: int,
-    filters: Mapping[str, object],
-) -> tuple[list[str], list[dict]]:
+    filters: Mapping[str, object], config=None,
+) -> tuple[list[str], list[dict], int]:
     path = _memory_file(databases)
     if path is None:
         return list(_MEMORY_COLUMNS), [], 0
-    conn = open_readonly(path)
-    try:
-        conn.execute("BEGIN")
-        where = " WHERE module='memory' AND (? IS NULL OR session_id=?)"
-        params: tuple[object, ...] = (session_id, session_id)
-        if "operation" in filters:
-            where += " AND operation IS ?"
-            params += (filters["operation"],)
-        total=conn.execute("SELECT COUNT(*) FROM traces"+where,params).fetchone()[0]
-        ids=conn.execute("SELECT id FROM traces"+where+" ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?",
-                         (*params,limit,offset)).fetchall()
-        traces=[SqliteTraceStore._get_with_conn(conn,row[0]) for row in ids]
-        talks = _conversations(conn, [trace.turn_id for trace in traces if trace.turn_id])
-    finally:
-        conn.close()
-    rows = [_memory_row(trace, talks.get(trace.turn_id or "", "")) for trace in traces]
-    return _columns(_MEMORY_COLUMNS, rows), rows, total
+    rows, total = read_traces(path, session_id=session_id, limit=limit, offset=offset, filters=filters, config=config)
+    return list(_MEMORY_COLUMNS), rows, total
 
 
-def _perception_row(
-    turn_id: str, session_id: str, created_at: object, trace: dict, conversation: str
-) -> dict:
-    metrics = trace.get("metrics") if isinstance(trace.get("metrics"), dict) else {}
-    row = {
-        "trace_id": str(metrics.get("trace_id") or turn_id),
-        "session_id": session_id,
-        "turn_id": turn_id,
-        "created_at": None if created_at is None else str(created_at),
-        "conversation": conversation,
-        "records": _json_cell(trace.get("records") or []),
-        "context": "查看完整上下文",
-        "context_iterations": len(trace.get("builds") or []),
-        "exposed_refs": _json_cell(trace.get("exposed_refs") or []),
-        "p3_hit_refs": _json_cell(trace.get("p3_hit_refs") or []),
-    }
-    for key, value in metrics.items():
-        if key != "trace_id":
-            row[key] = _json_cell(value)
-    return row
-
-
-def _memory_row(trace, conversation: str) -> dict:
-    return {
-        "trace_id": trace.trace_id,
-        "session_id": trace.session_id,
-        "turn_id": trace.turn_id,
-        "task_id": trace.task_id,
-        "job_id": trace.job_id,
-        "operation": trace.operation.value,
-        "validator_version": trace.validator_version,
-        "latency_ms": trace.latency_ms,
-        "created_at": trace.created_at.isoformat(),
-        "conversation": conversation,
-        "items": _json_cell([
-            {
-                "trace_item_id": item.trace_item_id,
-                "item_id": item.item_id,
-                "proposal_id": item.proposal_id,
-                "decision": item.decision.value,
-                "type": item.type,
-                "layer": item.layer.value if item.layer else None,
-                "source_type": item.source_type,
-                "source_ref": item.source_ref,
-                "validation_codes": list(item.runtime.validation_codes),
-            }
-            for item in trace.items
-        ]),
-    }
-
-
-def _conversations(conn, turn_ids: list[str]) -> dict[str, str]:
-    ids = [turn_id for turn_id in turn_ids if turn_id]
-    if not ids or not _has_table(conn, "messages"):
-        return {}
-    placeholders = ",".join("?" for _ in ids)
-    rows = conn.execute(
-        "SELECT turn_id, role, content_text FROM messages "
-        f"WHERE turn_id IN ({placeholders}) ORDER BY seq_id",
-        ids,
-    ).fetchall()
-    grouped: dict[str, list[str]] = {}
-    for turn_id, role, text in rows:
-        grouped.setdefault(turn_id, []).append(f"{role}: {text}")
-    return {turn_id: "\n".join(parts) for turn_id, parts in grouped.items()}
+def _trace_column_group(name):
+    if name in {"input_token_count", "output_token_count", "cache_hit_rate", "anchor_input_tokens", "anchor_output_tokens"}:
+        return "API usage"
+    if name.startswith("anchor_"):
+        return "History compaction"
+    if name.startswith("admission_") or name == "readback_miss_rate":
+        return "Admission feedback"
+    return "Build quality"
 
 
 def _columns(preferred: tuple[str, ...], rows: list[dict]) -> list[str]:
@@ -280,15 +172,6 @@ def _json_cell(value: object) -> object:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     return json.dumps(value, ensure_ascii=False)
-
-
-def _perception_payload(turn_json: str) -> dict | None:
-    try:
-        payload = json.loads(turn_json)
-    except json.JSONDecodeError:
-        return None
-    trace = payload.get("perception_trace") if isinstance(payload, dict) else None
-    return trace if isinstance(trace, dict) else None
 
 
 def _memory_file(databases: Mapping[str, Path]) -> Path | None:

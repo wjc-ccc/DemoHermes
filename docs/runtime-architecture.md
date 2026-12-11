@@ -29,7 +29,8 @@ Action 的账本、Guard、计划、工件和恢复位于 agent/core/action，�
       → MemoryContextLoader.freeze（启用时）
       → AgentLoop.run_turn
           → Handler.begin_turn：冻结授权工具、契约、计划凭证
-          → SkillRegistry.select：本轮选择一次，正文冻结
+          → SkillRegistry.freeze：本轮冻结一次 SkillSnapshot，摘要由 render() 给出
+          → ToolHandler.freeze：本轮冻结一次 ToolSnapshot
           → PerceptionBuilder.build → model.chat
           → 有工具请求：Handler 审批/分配 → Dispatch 执行
           → ToolCall 追加 → 回读纠偏 → tool 回注 → 下一次模型调用
@@ -64,13 +65,13 @@ Perception 内部经过保护、准入、Anchor 规划、历史选择和完成�
 
 会话存储独立于 Memory 和 Action 开关：所有组合都将会话、消息、轮次及工具事实提交到 SQLite，重启后恢复原会话。Memory 关闭时不加载记忆快照、记忆工具、Reviewer 与上下文预算；正常对话历史仍然恢复并参与后续请求。Action 关闭时不加载 Action 实现、不建立 Action 表。
 
-默认 Memory 开、Action 关。默认 calculator、use_skill、skill_manage；Memory 开时增加 memory_search/read/edit。bash/file 不默认注册。
+默认 Memory 开、Action 关。默认 calculator、read_file、write_file、edit_file、glob、grep、bash、use_skill；Memory 开时增加 memory_search/read/edit。
 
 启动：Action 查证 → Gateway → Reviewer → 入口启动渠道。停止：Gateway/渠道 → Memory 刷新与处理 → Dispatch 资源。每个 Runtime 拥有独立 EventBus、PerceptionTrace。事件只用于观测，不能替代事务通知或作业。
 
 ## 技能、评测与维护
 
-普通技能选择、冻结、use_skill、skill_manage、版本、备份和审计保留。新建 draft 通过可信管理入口审查启用，Runtime 不自动晋升。
+普通技能保留注册、选择、整轮冻结和 use_skill，以及版本、备份、回滚和审计。没有自动沉淀，Runtime 不自动晋升。
 
 Skill Evolution、反思、蒸馏、优化、候选 Shadow、晋升 Worker、专用作业及实现包已删除。SkillSelector 归 skills，AssemblyPolicy 归 Action 类型；通用 Eval、报告比较、消融、分类和 Memory 评测保留。
 

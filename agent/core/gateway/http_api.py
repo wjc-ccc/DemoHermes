@@ -1,5 +1,5 @@
 """
-FrontierHttpServer — 可视化前端的 HTTP / SSE 入口（仅标准库实现）
+FrontierHttpServer — 可视化前端的 HTTP / SSE 入口
 
 供 frontier 前端接入的 Web 服务：
     POST /api/chat      : 发送消息，同步获取 Agent 回复（走完整 MessageBus 链路）
@@ -41,16 +41,20 @@ from urllib.parse import parse_qs, urlparse
 
 from ..channel.channel_frontier import FrontierChannel
 from agent.types.events import LoopEvent
+from pydantic import ValidationError
+from agent.types.perception.trace import PerceptionTurnTrace
 from ..gateway.session_key import build_session_key
 from agent.core.memory.memory_scope import build_memory_scope
 from ..storage.sqlite.catalog import CatalogError, list_catalog, read_table_page
 from .gateway import Gateway
-from .trace_modules import list_modules, list_traces
+from .trace_modules import list_modules, list_traces, perception_summary
+from agent.types.model_usage import cache_hit_rate
+from .memory_trace_queries import trace_detail, run_detail, source_detail, list_runs
 
 logger = logging.getLogger(__name__)
 
 # SSE 心跳间隔（秒）：防止代理/浏览器静默断连
-_SSE_HEARTBEAT = 15.0
+from agent.types.observability import ObservabilityConfig
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -137,7 +141,7 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             self._send_json(self.server.gateway.status())
         elif path == "/api/sessions":
-            self._send_json({"sessions": self.server.gateway.store.list_sessions()})
+            self._send_json({"sessions": self.server.storage.sessions.list_sessions()})
         elif path == "/api/events":
             self._handle_sse()
         elif path == "/api/debug/memory/session":
@@ -160,6 +164,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._handle_debug_trace_modules()
         elif path == "/api/debug/traces":
             self._handle_debug_traces(query)
+        elif path == "/api/debug/traces/perception/context":
+            self._handle_debug_request_context(query)
+        elif path in ("/api/debug/traces/memory", "/api/debug/traces/memory/run", "/api/debug/traces/memory/runs", "/api/debug/traces/memory/source"):
+            self._handle_debug_memory_trace(query, path)
         else:
             self._send_json({"error": f"unknown path: {path}"}, status=404)
 
@@ -215,9 +223,9 @@ class _Handler(BaseHTTPRequestHandler):
         session_key = build_session_key(source, agent_id=gateway.agent_id)
         requested_session_id = str(query.get("session_id") or "")
         session = (
-            gateway.store.get_session(requested_session_id)
+            self.server.storage.sessions.get_session(requested_session_id)
             if requested_session_id
-            else gateway.store.find(session_key)
+            else self.server.storage.sessions.find(session_key)
         )
         if session is None:
             self._send_json({
@@ -249,7 +257,7 @@ class _Handler(BaseHTTPRequestHandler):
                 for m in session.messages
             ],
             "tool_calls": [
-                tc.observation_payload() for tc in session.tool_calls
+                tc.model_dump(mode="json") for tc in session.tool_calls
             ],
         })
 
@@ -258,7 +266,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         source = FrontierChannel.build_source(query)
         scope = build_memory_scope(source)
-        store = self.server.gateway.store
+        store = self.server.storage.sessions
         reader = getattr(store, "list_debug_sessions", None)
         sessions = reader(scope_key=scope.storage_key) if reader else []
         self._send_json({"sessions": sessions, "scope_key": scope.storage_key})
@@ -267,7 +275,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._require_debug():
             return
         session_id = str(query.get("session_id") or "")
-        store = self.server.gateway.store
+        store = self.server.storage.sessions
         reader = getattr(getattr(store, "executions", None), "list_turns", None)
         turns = reader(session_id) if session_id and reader else []
         self._send_json({"session_id": session_id, "turns": turns})
@@ -276,7 +284,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._require_debug():
             return
         turn_id = str(query.get("turn_id") or "")
-        store = self.server.gateway.store
+        store = self.server.storage.sessions
         reader = getattr(getattr(store, "executions", None), "get_turn", None)
         turn = reader(turn_id) if turn_id and reader else None
         if turn is None:
@@ -298,33 +306,51 @@ class _Handler(BaseHTTPRequestHandler):
             except ValueError:
                 self._send_json({"error": "iteration must be a positive integer"}, status=400)
                 return
-        store = self.server.gateway.store
+        store = self.server.storage.sessions
         reader = getattr(getattr(store, "executions", None), "get_turn", None)
         persisted_turn = reader(turn_id) if turn_id and reader else None
         persisted = persisted_turn.get("perception_trace") if persisted_turn else None
-        trace = self.server.gateway.perception_trace
+        trace = self.server.perception_trace
         latest = trace.get(turn_id) if trace and turn_id else (trace.latest() if trace else None)
         payload = persisted or (latest.model_dump(mode="json") if latest else None)
-        builds = payload.get("builds", []) if isinstance(payload, dict) else []
-        builds = [build for build in builds if isinstance(build, dict)]
-        selected = (next((build for build in builds if build.get("iteration") == iteration), None)
-                    if iteration is not None else builds[-1] if builds else None)
-        reason = None
-        if not builds:
-            reason = "full_context_not_saved"
-        elif selected is None:
-            reason = "iteration_not_found"
-        elif selected.get("messages") is None:
-            reason = "context_build_failed"
+        try:
+            payload = PerceptionTurnTrace.model_validate(payload).model_dump(mode="json") if isinstance(payload, dict) and payload.get("builds") is not None else None
+        except ValidationError:
+            payload = None
+        builds = payload.get("builds", []) if payload else []
+        selected = next((build for build in builds if build.get("iteration") == iteration), None) if iteration is not None else (builds[-1] if builds else None)
+        if selected is not None:
+            main = [call for call in selected["calls"] if call.get("purpose") == "main"]
+            selected = {**selected,
+                "cache_hit_rate": cache_hit_rate((call.get("input_token_count"), call.get("cached_input_tokens")) for call in main),
+                "calls": [{**call, "cache_hit_rate": cache_hit_rate([(call.get("input_token_count"), call.get("cached_input_tokens"))])} for call in selected["calls"]]}
         self._send_json({
             "turn_id": turn_id or (latest.trace_id if latest else None),
-            "trace": {key: value for key, value in payload.items() if key != "builds"} if isinstance(payload, dict) else None,
+            "trace": {"trace_id": payload.get("trace_id")} if payload else None,
+            "summary": perception_summary(payload),
             "window": trace.snapshot().model_dump(mode="json") if trace else None,
-            "iterations": [{"iteration": build.get("iteration"), "available": build.get("messages") is not None,
-                            "error": build.get("error")} for build in builds],
+            "iterations": [{"iteration": build.get("iteration"), "status": build.get("status"), "error_text": build.get("error_text")} for build in builds],
             "build": selected,
-            "unavailable_reason": reason,
+            "unavailable_reason": "summary_not_saved" if not builds else "iteration_not_found" if selected is None else None,
         })
+
+    def _handle_debug_request_context(self, query: dict) -> None:
+        if not self._require_debug():
+            return
+        turn_id = str(query.get('turn_id') or '')
+        purpose = str(query.get('purpose') or 'main')
+        try:
+            iteration, attempt = int(query.get('iteration') or 0), int(query.get('attempt') or 0)
+            if not turn_id or iteration < 1 or attempt < 1 or purpose != 'main':
+                raise ValueError()
+        except (TypeError, ValueError):
+            self._send_json({'error': 'turn_id, positive iteration/attempt and purpose=main are required'}, status=400)
+            return
+        recorder = self.server.request_contexts
+        context = recorder.get(turn_id, iteration, purpose, attempt) if recorder is not None else None
+        self._send_json(dict(turn_id=turn_id, iteration=iteration, purpose=purpose, attempt=attempt,
+            available=context is not None, context=context,
+            unavailable_reason=None if context is not None else 'request_context_not_saved'))
 
     def _handle_debug_tables(self) -> None:
         if not self._require_debug():
@@ -335,7 +361,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._require_debug():
             return
         try:
-            limit = int(query.get("limit") or 50)
+            limit = int(query.get("limit") or self.server.config.default_page_size)
             offset = int(query.get("offset") or 0)
         except ValueError:
             self._send_json({"error": "limit and offset must be integers"}, status=400)
@@ -348,7 +374,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self.server.observe_databases,
                 str(query.get("database") or ""),
                 str(query.get("table") or ""),
-                limit=limit,
+                limit=limit, config=self.server.config,
                 offset=offset,
                 filters=filters,
             )
@@ -362,11 +388,33 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send_json(list_modules())
 
+    def _handle_debug_memory_trace(self, query, route):
+        if not self._require_debug():
+            return
+        try:
+            path = self.server.observe_databases.get("agent")
+            if path is None or not Path(path).is_file():
+                raise CatalogError("unknown database")
+            trace_id = str(query.get("trace_id") or "")
+            if route.endswith("/runs"):
+                payload = list_runs(path, card_id=str(query.get("card_id") or ""), job_id=str(query.get("job_id") or ""),
+                    run_id=str(query.get("run_id") or ""), limit=int(query.get("limit") or self.server.config.default_page_size), offset=int(query.get("offset") or 0), config=self.server.config)
+            elif route.endswith("/run"):
+                payload = run_detail(path, str(query.get("run_id") or ""), trace_id or None)
+            elif route.endswith("/source"):
+                payload = source_detail(path, trace_id, str(query.get("source_ref") or ""))
+            else:
+                payload = trace_detail(path, trace_id)
+        except (CatalogError, ValueError) as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
+        self._send_json(payload)
+
     def _handle_debug_traces(self, query: dict) -> None:
         if not self._require_debug():
             return
         try:
-            limit = int(query.get("limit") or 50)
+            limit = int(query.get("limit") or self.server.config.default_page_size)
             offset = int(query.get("offset") or 0)
         except ValueError:
             self._send_json({"error": "limit and offset must be integers"}, status=400)
@@ -379,7 +427,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self.server.observe_databases,
                 str(query.get("module") or ""),
                 session_id=str(query.get("session_id") or "") or None,
-                limit=limit,
+                limit=limit, config=self.server.config,
                 offset=offset,
                 filters=filters,
             )
@@ -391,7 +439,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _handle_debug_context(self, query: dict) -> None:
         if not self._require_debug():
             return
-        memory_context = getattr(self.server.gateway, "_memory_context", None)
+        memory_context = self.server.memory
         if memory_context is None:
             self._send_json({
                 "snapshot": None,
@@ -407,6 +455,7 @@ class _Handler(BaseHTTPRequestHandler):
             "scope_kind": scope.scope_kind,
             "scope_key": scope.storage_key,
             "snapshot": snapshot.model_dump(mode="json"),
+            "rendered": [block.model_dump(mode="json") for block in snapshot.render()],
         })
 
     def _handle_sse(self) -> None:
@@ -423,7 +472,7 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             while True:
                 try:
-                    event = q.get(timeout=_SSE_HEARTBEAT)
+                    event = q.get(timeout=self.server.config.sse_heartbeat)
                     self.wfile.write(f"data: {_event_to_json(event)}\n\n".encode("utf-8"))
                 except queue.Empty:
                     self.wfile.write(b": ping\n\n")
@@ -448,6 +497,11 @@ class FrontierHttpServer(ThreadingHTTPServer):
         host: str = "127.0.0.1",
         port: int = 8000,
         *,
+        storage=None,
+        perception_trace=None,
+        memory=None,
+        request_contexts=None,
+        config: ObservabilityConfig | None = None,
         enable_memory_debug: bool = False,
         observe_databases: Mapping[str, Path] | None = None,
         api_token: str | None = None,
@@ -455,6 +509,11 @@ class FrontierHttpServer(ThreadingHTTPServer):
     ):
         if host not in _LOOPBACK_HOSTS and not api_token:
             raise ValueError(f"监听非本机地址 {host} 时必须配置 api_token")
+        self.config = config or ObservabilityConfig()
+        self.storage = storage
+        self.perception_trace = perception_trace
+        self.memory = memory
+        self.request_contexts = request_contexts
         self.gateway = gateway
         self.enable_memory_debug = enable_memory_debug
         self.observe_databases = dict(observe_databases or {})

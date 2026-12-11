@@ -1,22 +1,22 @@
 """
 agent/core/skills 包 — 技能系统（程序性资产）
 
-技能 = 版本化、可评测、按条件选择的 Markdown 程序性知识：
-    - Level 1：name + 描述（做什么 + 何时使用），只有 active 技能进 system prompt
-    - Level 2：完整正文，LLM 调用 use_skill 时才加载，且限定为本 turn 冻结的版本
+技能 = 放在 data/skills 里的 Markdown 说明：
+    - Level 1：name + 描述，进入本轮冻结的摘要
+    - Level 2：完整正文，LLM 调用 use_skill 时从这份快照加载
 
 两个面：
-    SkillRegistry   只读：扫描、选择（select）、加载
-    SkillRepository 只写：create / patch / promote / disable / rollback
+    SkillRegistry    只读目录：扫描、选择、冻结
+    SkillRepository  版本库：追加备份、导入、改属主、恢复文件
 
 目录约定：
-    agent/core/skills/builtin/<skill_name>/SKILL.md   # 内置，人工维护
-    data/skills/<skill_name>/SKILL.md            # 运行期沉淀的候选
+    data/skills/<skill_name>/SKILL.md
+    source: system   直接导入，默认
+    source: user     人编写，必须带 owner
 """
 from agent.core.skills.base import SkillParseError, normalize_skill_name
 from agent.core.skills.registry import SkillRegistry
 from agent.core.skills.repository import SkillRepository
-from .skill_manage_tool import SkillManageTool
 from .skill_tool import UseSkillTool
 
-__all__ = ['SkillManageTool', 'SkillParseError', 'SkillRegistry', 'SkillRepository', 'UseSkillTool', 'normalize_skill_name']
+__all__ = ['SkillParseError', 'SkillRegistry', 'SkillRepository', 'UseSkillTool', 'normalize_skill_name']

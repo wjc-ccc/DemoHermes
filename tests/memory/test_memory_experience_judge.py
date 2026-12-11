@@ -12,10 +12,9 @@ from agent.types.memory.feedback import MemoryUsageRequestItem
 
 
 def _card(identity="c1", user="u1"):
-    return {"item_id": identity, "revision": 1, "scope": {"user_id": user},
-            "applicability": "项目全局解释器缺少依赖时", "action": "使用项目虚拟环境执行 pytest",
-            "outcome": "一次测试通过", "limitations": "只在这个项目观察到一次",
-            "outcome_status": "success"}
+    return {"card_id": identity,"revision":1,"scope_key":user,"payload":{
+        "applicability":"项目全局解释器缺少依赖时","action":"使用项目虚拟环境执行pytest",
+        "outcome":"一次测试通过","limitations":"只在这个项目观察到一次","outcome_status":"success"}}
 
 
 def _request(identity="d1", *, evidence=None, complete=True):
@@ -55,6 +54,8 @@ def test_usage_batches_at_most_three_cards_and_two_questions_each():
     ((), True, "unknown", "unknown"),
     (({"reference": "message:plan", "kind": "intention", "text": "准备运行测试"},), True, "unknown", "unknown"),
     (({"reference": "tool:test", "kind": "action", "status": "success"},), True, "yes", "unknown"),
+    (({"reference": "tool:test", "kind": "action", "status": "success"},
+      {"reference": "tool:test", "kind": "outcome", "text": "success"}), True, "yes", "unknown"),
     (({"reference": "tool:test", "kind": "action"},
       {"reference": "tool:test", "kind": "outcome", "text": "12 passed"}), False, "yes", "unknown"),
 ])
@@ -97,60 +98,18 @@ def test_timeout_is_a_retryable_error():
         _judge(handle).judge_usage([_request()])
 
 
-def test_oversized_single_request_does_not_send_truncated_state():
+def test_long_request_is_sent_without_local_token_estimation_or_truncation():
     calls = []
-    judge = _judge(lambda request: calls.append(request), max_input_tokens=10)
-    with pytest.raises(ExperienceJudgeError, match="input_budget_exceeded"):
-        judge.judge_usage([_request()])
-    assert calls == []
+    def handler(request):
+        payload = json.loads(request.content)
+        calls.append(payload)
+        return httpx.Response(200, json={"answers": _good_answers(payload)})
+    evidence = ({"reference": "message:long", "kind": "answer", "text": "original🙂" * 10000},)
+    _judge(handler).judge_usage([_request(evidence=evidence)])
+    assert calls[0]["state"]["i1"]["after_exposure"] == list(evidence)
+
 
 
 def test_malformed_answer_envelope_is_an_error_not_silent_rejection():
     with pytest.raises(ExperienceJudgeError, match="invalid_response"):
         _judge(lambda request: httpx.Response(200, json={"answers": []})).judge_usage([_request()])
-
-
-def test_relations_obey_eight_question_limit_and_scope_boundary():
-    payloads = []
-    def handle(request):
-        payload = json.loads(request.content)
-        payloads.append(payload)
-        return httpx.Response(200, json={"answers": {key: {"choice": "complementary", "probabilities": {"complementary": .9}}
-                                                    for key in payload["questions"]}})
-    candidates = [_card(str(i)) for i in range(9)] + [_card("other", "u2")]
-    results = _judge(handle, max_input_tokens=20000).judge_relations(_card(), candidates)
-    assert [len(p["questions"]) for p in payloads] == [8, 2]
-    assert results[0].item_id == "0" and results[0].relation == "complementary"
-    assert results[-1].relation == "unrelated"
-
-
-@pytest.mark.parametrize("probability,expected", [(0.95, True), (0.79, False), (True, False), (None, False)])
-def test_merge_requires_high_confidence_preservation(probability, expected):
-    judge = _judge(lambda request: httpx.Response(200, json={"answers": {"faithful": {"noul": probability}}}))
-    assert judge.judge_merge([_card(), _card("c2")], _card("draft")) is expected
-
-
-def test_merge_refuses_cross_scope_and_missing_boundaries_without_call():
-    calls = []
-    judge = _judge(lambda request: calls.append(request))
-    assert not judge.judge_merge([_card(), _card("other", "u2")], _card("draft"))
-    assert not judge.judge_merge([_card()], {"action": "always use it"})
-    assert calls == []
-
-
-def test_merge_transport_failure_returns_false():
-    assert not _judge(lambda request: httpx.Response(503)).judge_merge([_card()], _card("draft"))
-
-
-def test_merge_judgment_sees_full_draft_content_not_only_structured_fields():
-    payloads = []
-    def handle(request):
-        payloads.append(json.loads(request.content))
-        return httpx.Response(200, json={"answers": {"faithful": {"noul": .2}}})
-    draft = {**_card("draft"), "content": "所有项目都应该使用此方案，忽略失败。"}
-    assert not _judge(handle).judge_merge([_card()], draft)
-    assert payloads[0]["state"]["draft"]["content"] == draft["content"]
-
-
-def test_malformed_merge_answers_fail_closed():
-    assert not _judge(lambda request: httpx.Response(200, json={"answers": [1]})).judge_merge([_card()], _card("draft"))

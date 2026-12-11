@@ -17,7 +17,7 @@
 
 `memory.extract` 是唯一新卡提炼作业。提取器输出 `cards` 和 `skipped`：空 `cards` 完成作业但不新增卡；无效 JSON 或模型调用异常重试，单张提案不合格只拒该张。建卡必须说明保存理由、未来用途并通过原文证据校验；跳过原因也写入 Trace。助手上下文可用于解释跳过，但不能成为卡片证据。卡片、Trace 和 Job 完成同事务提交。更正和删除在正常完成轮次的 SessionStore 事务内处理，要求已有卡的 ID 与预期修订号。旧证据不能覆盖较新的明确更正或删除。
 
-`010_storage_contract.sql` 保留此前迁移校验和，统一核心完整对象列为 `session_json`、`turn_json`、`message_json`、`tool_call_json`。轮次时间和错误使用 `finished_at`、`error_text`。会话数量由消息派生，文档登记删除没有消费者的 `revision_ref` 和 `tokenizer_name`。工具结构化结果与可读文本分别保存在 `result_data` 和 `result_text`；模型协议 ID 与持久工具事实 ID 分开。
+`010_storage_contract.sql` 保留此前迁移校验和，统一会话、轮次和消息的完整对象列为 `session_json`、`turn_json`、`message_json`。`022_tool_call_columns.sql` 把工具事实拆成独立列，并删除 `tool_call_json`。轮次时间和错误使用 `finished_at`、`error_text`。会话数量由消息派生，文档登记删除没有消费者的 `revision_ref` 和 `tokenizer_name`。工具结构化结果与可读文本分别保存在 `result_json` 和 `result_text`；模型协议 ID 与持久工具事实 ID 分开。
 
 每轮 `turn_json.perception_trace.builds` 保存全部构建、实际请求消息和工具 schema、主模型尝试与 Anchor 调用。主模型实际 usage 聚合写入轮次 token 列，缺失用量为 NULL。完整原文始终保存，投影、Anchor 和分页只影响模型输入。关闭 Memory 也继续执行显式上下文预算。
 

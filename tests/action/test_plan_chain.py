@@ -55,7 +55,7 @@ def test_rejected_artifact_stops_chain_and_resume_skips_accepted_segment(tmp_pat
     runtime = build_runtime(RuntimeConfig(use_action=True, use_memory=True, data_root=tmp_path), model_registry=Models())
     source = SessionSource(user_id="u")
     scope = build_memory_scope(source)
-    action = runtime.action
+    action = runtime.tools.action
     action.gates.register("balanced", lambda artifact: GateDecision(
         verdict="accept" if artifact.body["total"] == 100 else "block", layer="semantics", reasons=("total_mismatch",)))
     schema = {"type": "object", "properties": {"total": {"type": "integer"}}, "required": ["total"], "additionalProperties": False}

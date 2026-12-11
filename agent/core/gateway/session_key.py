@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from agent.types.channel import SessionSource
 
-
+## 根据 SessionSource 构建 session key session source来源于channel
+## channel + agent + user/group + chat_id + thread_id
 def build_session_key(source: SessionSource, agent_id: str = "main") -> str:
     """
     DM:    agent:{id}:{channel}:dm:{chat_id}[:user:{uid}][:thread:{tid}]

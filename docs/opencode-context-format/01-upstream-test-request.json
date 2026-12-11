@@ -1,0 +1,24 @@
+{
+  "model": "gpt-4.1-mini",
+  "input": [
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Say hello."
+        }
+      ]
+    }
+  ],
+  "instructions": "You are concise.",
+  "store": false,
+  "include": [
+    "reasoning.encrypted_content"
+  ],
+  "stream": true,
+  "max_output_tokens": 20,
+  "temperature": 0
+}
+

@@ -5,24 +5,24 @@ import pytest
 from agent.types.memory.document import MarkdownRevisionConflictError
 from agent.types.memory.document import MemoryManualContentError, MemoryManualFileInvalidError, MemoryManualScopeError
 from agent.core.storage.sqlite.markdown_documents import MarkdownDocuments
-from agent.types.memory.scope import MemoryScope
+from agent.types.memory.scope import IdentityScope
 from agent.core.storage.sqlite.runtime_storage import RuntimeStorage
 
 
 def _editor(tmp_path, *, max_tokens=1200):
     storage = RuntimeStorage.open(tmp_path / "agent.db")
-    return MarkdownDocuments(tmp_path / "memory", storage.db, max_tokens=max_tokens), storage
+    return MarkdownDocuments(tmp_path / "memory", storage.db), storage
 
 
 def _scope():
-    return MemoryScope(tenant_id="cli", user_id="alice")
+    return IdentityScope(tenant_id="cli", user_id="alice")
 
 
 def _versions(storage, scope):
     with storage.db.read() as conn:
         return conn.execute(
-            "SELECT revision,content,actor,reason,source_ref FROM memory_document_versions "
-            "WHERE scope_key=? ORDER BY revision",
+            "SELECT v.revision,v.content,v.actor,v.reason,v.source_ref FROM memory_document_versions v "
+            "JOIN memory_documents d ON d.document_id=v.document_id WHERE d.scope_key=? ORDER BY v.revision",
             (scope.storage_key,),
         ).fetchall()
 
@@ -79,7 +79,7 @@ def test_manual_edit_does_not_create_card_or_sync_job(tmp_path):
                    source_ref="message:m1")
     with storage.db.read() as conn:
         assert conn.execute("SELECT COUNT(*) FROM memory_cards").fetchone()[0] == 0
-        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM memory_jobs").fetchone()[0] == 0
 
 
 def test_invalid_external_edit_falls_back_and_explicit_restore_recovers(tmp_path):
@@ -91,7 +91,7 @@ def test_invalid_external_edit_falls_back_and_explicit_restore_recovers(tmp_path
         actor="human", reason="建立手册",
     )
     path = tmp_path / "memory" / scope.storage_key / "MEMORY.md"
-    invalid = "超长内容" * 20
+    invalid = "password: invalid-secret"
     path.write_text(invalid, encoding="utf-8")
 
     fallback = editor.read(scope)
@@ -119,7 +119,7 @@ def test_invalid_first_file_does_not_enter_context_or_history(tmp_path):
     scope = _scope()
     path = tmp_path / "memory" / scope.storage_key / "MEMORY.md"
     path.parent.mkdir(parents=True)
-    path.write_text("太长了" * 10, encoding="utf-8")
+    path.write_text("password: invalid-secret", encoding="utf-8")
 
     result = editor.read(scope)
     assert result.snapshot.content == ""
@@ -165,14 +165,14 @@ def test_invalid_utf8_file_can_be_restored_by_disk_hash(tmp_path):
 def test_rejects_group_scope_secrets_and_budget_without_touching_policy(tmp_path):
     editor, _ = _editor(tmp_path, max_tokens=10)
     with pytest.raises(MemoryManualScopeError):
-        editor.read(MemoryScope(tenant_id="group"))
+        editor.read(IdentityScope(tenant_id="group"))
 
     scope = _scope()
     initial_hash = editor.read(scope).snapshot.content_hash
     policy = tmp_path / "memory" / "POLICY.md"
     policy.parent.mkdir(parents=True, exist_ok=True)
     policy.write_text("Policy content", encoding="utf-8")
-    for content in ("密码: abcdef", "sk-abcdefghijklm", "中文" * 20):
+    for content in ("密码: abcdef", "sk-abcdefghijklm"):
         with pytest.raises(MemoryManualContentError):
             editor.replace_user(
                 scope, content, expected_hash=initial_hash,

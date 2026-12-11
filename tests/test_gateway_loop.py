@@ -15,6 +15,7 @@ Gateway / AgentLoop / Tool / Skill 全链路测试
 运行：.venv/Scripts/python.exe -m pytest tests/test_gateway_loop.py -v
 """
 from __future__ import annotations
+from tests.agent_fakes import make_gateway, run_agent_turn
 from agent.types.tools import ToolInvocationContext
 
 import sys
@@ -27,17 +28,19 @@ import pytest
 
 # 保证从项目根可 import agent 包（pytest 从任意目录运行都行）
 ROOT = Path(__file__).resolve().parents[1]
+_SAMPLE_SKILLS = ROOT / "agent" / "core" / "skills" / "builtin"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from agent.core.agent import Agent
 from agent.core.event_bus import EventBus
-from tests.loop_fakes import make_loop
+from tests.agent_fakes import make_agent
 from agent.core.building_messages import (
     build_assistant_message,
     build_tool_message,
     build_user_message,
 )
-from agent.types.memory.scope import MemoryScope
+from agent.types.memory.scope import IdentityScope
 from agent.types.channel import InboundEvent, SessionSource
 from agent.types.conversation import Session, ToolCall, TurnResult
 from agent.core.perception.perception_engine import PerceptionBuilder
@@ -48,7 +51,7 @@ from agent.types.model import ModelResponse, ToolCallRequest
 from agent.core.skills.registry import SkillRegistry
 from agent.core.skills.skill_tool import UseSkillTool
 from agent.core.tools.calculator_tools import CalculatorTool
-from agent.core.tools.registry import ToolRegistry
+from tests.agent_fakes import ToolSet
 
 
 # ================= Mock 模型 =================
@@ -100,7 +103,7 @@ def test_session_key_thread():
 
 
 # ================= 2. SqliteSessionStore =================
-_STORE_SCOPE = MemoryScope(tenant_id="cli", user_id="u1")
+_STORE_SCOPE = IdentityScope(tenant_id="cli", user_id="u1")
 
 
 def test_store_get_or_create_and_find(session_store):
@@ -115,7 +118,7 @@ def test_store_rejects_scope_change_on_same_key(session_store):
     store = session_store
     store.get_or_create("k1", scope=_STORE_SCOPE)
     with pytest.raises(ValueError):
-        store.get_or_create("k1", scope=MemoryScope(tenant_id="cli", user_id="u2"))
+        store.get_or_create("k1", scope=IdentityScope(tenant_id="cli", user_id="u2"))
 
 
 def test_store_close_and_reset_new_session_id(session_store):
@@ -139,14 +142,14 @@ def test_build_assistant_message_with_tool_calls():
     req = ToolCallRequest(id="call_1", name="calculator", arguments={"expression": "1+1"}, arguments_raw='{"expression":"1+1"}')
     msg = build_assistant_message("", [req])
     assert msg.role == "assistant"
-    assert msg.metadata["tool_calls"][0]["id"] == "call_1"
+    assert req.id == "call_1" and msg.content_text == ""
 
 
 def test_build_tool_message():
-    record = ToolCall(tool_call_id="call_1", tool_name="calculator", status="success", result_text="1+1 = 2")
+    record = ToolCall(tool_call_id="call_1", tool_name="calculator", status="success", result_json={"text": "1+1 = 2"})
     msg = build_tool_message(record)
     assert msg.role == "tool"
-    assert msg.metadata["tool_call_id"] == "call_1"
+    assert msg.tool_call_id == "call_1"
     assert "2" in msg.content_text
 
 
@@ -154,13 +157,13 @@ def test_build_tool_message():
 def test_calculator_basic():
     tool = CalculatorTool()
     r = tool.execute({"expression": "(3+5)*2"}, context=ToolInvocationContext())
-    assert r.ok and r.data["value"] == 16
+    assert r.ok and r.output["value"] == 16
 
 
 def test_calculator_functions():
     tool = CalculatorTool()
-    assert tool.execute({"expression": "sqrt(16)+2**3"}, context=ToolInvocationContext()).data["value"] == 12
-    assert tool.execute({"expression": "max(1,9,3)"}, context=ToolInvocationContext()).data["value"] == 9
+    assert tool.execute({"expression": "sqrt(16)+2**3"}, context=ToolInvocationContext()).output["value"] == 12
+    assert tool.execute({"expression": "max(1,9,3)"}, context=ToolInvocationContext()).output["value"] == 9
 
 
 def test_calculator_rejects_injection():
@@ -176,18 +179,18 @@ def test_calculator_bad_expression():
 
 
 # ================= 5. Skill 体系 =================
-def test_skill_registry_loads_builtin():
-    registry = SkillRegistry()
+def test_skill_registry_loads_sample_directory():
+    registry = SkillRegistry(skill_dirs=[_SAMPLE_SKILLS])
     assert "weekly_report" in registry.list_skills()
-    summary = registry.summaries_prompt()
+    summary = registry.freeze().render()[0].content
     assert "weekly_report" in summary and "use_skill" in summary
 
 
 def test_use_skill_tool():
-    registry = SkillRegistry()
+    registry = SkillRegistry(skill_dirs=[_SAMPLE_SKILLS])
     tool = UseSkillTool(registry)
     r = tool.execute({"skill_name": "weekly_report"}, context=ToolInvocationContext())
-    assert r.ok and "周报" in r.result_text
+    assert r.ok and "周报" in r.text
     assert not tool.execute({"skill_name": "不存在"}, context=ToolInvocationContext()).ok
 
 
@@ -197,7 +200,9 @@ def test_perception_engine_maps_tool_messages():
     session.add_message(build_user_message(make_event("算一下 1+1")))
     req = ToolCallRequest(id="call_1", name="calculator", arguments={"expression": "1+1"}, arguments_raw='{"expression": "1+1"}')
     session.add_message(build_assistant_message("", [req]))
-    record = ToolCall(tool_call_id="call_1", tool_name="calculator", status="success", result_text="1+1 = 2")
+    record = ToolCall(tool_call_id="call_1", provider_tool_call_id="call_1", tool_name="calculator",
+        status="success", result_json={"text": "1+1 = 2"}, arguments_json={"expression": "1+1"})
+    session.tool_calls.append(record)
     session.add_message(build_tool_message(record))
 
     messages = PerceptionBuilder().build(session).messages
@@ -212,10 +217,10 @@ def test_perception_engine_maps_tool_messages():
 def test_perception_engine_injects_skill_summary_and_ephemeral():
     session = Session(session_key="k")
     session.add_message(build_user_message(make_event("hi")))
-    selection = SkillRegistry().select()
+    skills = SkillRegistry(skill_dirs=[_SAMPLE_SKILLS]).freeze()
     messages = PerceptionBuilder().build(
         session,
-        skill_selection=selection,
+        snapshots=(skills,),
         ephemeral_prompt="你在测试环境",
     ).messages
     systems = [m["content"] for m in messages if m["role"] == "system"]
@@ -225,15 +230,16 @@ def test_perception_engine_injects_skill_summary_and_ephemeral():
 
 
 # ================= 7. AgentLoop 多步工具循环 =================
-def _make_loop(script) -> tuple[AgentLoop, EventBus]:
-    tools = ToolRegistry()
+def _make_agent(script) -> tuple[Agent, EventBus]:
+    tools = ToolSet()
     tools.register(CalculatorTool())
-    tools.register(UseSkillTool(SkillRegistry()))
+    sample = SkillRegistry(skill_dirs=[_SAMPLE_SKILLS])
+    tools.register(UseSkillTool(sample))
     bus = EventBus()
-    loop = make_loop(
+    loop = make_agent(
         model=MockModel(script),
         tools=tools,
-        skills=SkillRegistry(),
+        skills=sample,
         event_bus=bus,
     )
     return loop, bus
@@ -248,10 +254,10 @@ def test_loop_tool_call_then_final_text():
         # 第二步：模型看到工具结果，给出最终文本
         ModelResponse(text="结果是 16"),
     ]
-    loop, bus = _make_loop(script)
+    loop, bus = _make_agent(script)
     q = bus.subscribe()
     session = Session(session_key="k")
-    result = loop.run_turn(session, build_user_message(make_event("算一下 (3+5)*2")))
+    result = run_agent_turn(loop, session, build_user_message(make_event("算一下 (3+5)*2")))
 
     assert result.completed and result.final_text == "结果是 16"
     roles = [m.role for m in session.messages]
@@ -278,35 +284,35 @@ def test_loop_skill_call_flow():
         ]),
         ModelResponse(text="# 本周工作周报\n..."),
     ]
-    loop, _ = _make_loop(script)
+    loop, _ = _make_agent(script)
     session = Session(session_key="k")
-    result = loop.run_turn(session, build_user_message(make_event("帮我写周报")))
+    result = run_agent_turn(loop, session, build_user_message(make_event("帮我写周报")))
     assert result.completed
     assert "周报" in session.messages[2].content_text  # 技能正文已回注
 
 
 def test_loop_plain_text_single_step():
-    loop, _ = _make_loop([ModelResponse(text="你好呀")])
+    loop, _ = _make_agent([ModelResponse(text="你好呀")])
     session = Session(session_key="k")
-    result = loop.run_turn(session, build_user_message(make_event("hi")))
+    result = run_agent_turn(loop, session, build_user_message(make_event("hi")))
     assert result.completed and result.final_text == "你好呀"
     assert len(loop.model.calls) == 1
 
 
 # ================= 8. AgentLoop 容错 =================
 def test_loop_model_error_retries_then_fails():
-    loop, _ = _make_loop([RuntimeError("网络抖动"), RuntimeError("还是失败"), RuntimeError("彻底失败")])
+    loop, _ = _make_agent([RuntimeError("网络抖动"), RuntimeError("还是失败"), RuntimeError("彻底失败")])
     loop.model_retries = 2
     session = Session(session_key="k")
-    result = loop.run_turn(session, build_user_message(make_event("hi")))
+    result = run_agent_turn(loop, session, build_user_message(make_event("hi")))
     assert not result.completed and "模型调用失败" in result.error
     assert len(loop.model.calls) == 3  # 1 + 2 次重试
 
 
 def test_loop_model_recovers_on_retry():
-    loop, _ = _make_loop([RuntimeError("抖动"), ModelResponse(text="恢复成功")])
+    loop, _ = _make_agent([RuntimeError("抖动"), ModelResponse(text="恢复成功")])
     session = Session(session_key="k")
-    result = loop.run_turn(session, build_user_message(make_event("hi")))
+    result = run_agent_turn(loop, session, build_user_message(make_event("hi")))
     assert result.completed and result.final_text == "恢复成功"
 
 
@@ -317,9 +323,9 @@ def test_loop_tool_error_fed_back_not_crash():
         ]),
         ModelResponse(text="工具不存在，我直接回答"),
     ]
-    loop, _ = _make_loop(script)
+    loop, _ = _make_agent(script)
     session = Session(session_key="k")
-    result = loop.run_turn(session, build_user_message(make_event("hi")))
+    result = run_agent_turn(loop, session, build_user_message(make_event("hi")))
     assert result.completed
     assert session.messages[2].role == "tool"
     assert "失败" in session.messages[2].content_text  # 错误已回注给模型
@@ -333,19 +339,19 @@ def test_loop_max_iterations_fallback():
         ])
         for i in range(10)
     ]
-    loop, _ = _make_loop(infinite_calls)
+    loop, _ = _make_agent(infinite_calls)
     loop.max_iterations = 3
     session = Session(session_key="k")
-    result = loop.run_turn(session, build_user_message(make_event("hi")))
+    result = run_agent_turn(loop, session, build_user_message(make_event("hi")))
     assert not result.completed and result.error == "max_iterations"
     assert result.final_text  # 兜底文案非空
 
 
 # ================= 9. Gateway 总线回路 =================
 def _make_gateway(script, store) -> Gateway:
-    loop, _ = _make_loop(script)
+    loop, _ = _make_agent(script)
     from agent.core.channel.channel_cli import CliChannel
-    gateway = Gateway(loop=loop, store=store)
+    gateway = make_gateway(agent=loop, store=store)
     gateway.register_channel(CliChannel())
     gateway.start()
     return gateway
@@ -358,7 +364,7 @@ def test_gateway_ask_roundtrip(session_store):
         assert reply.text == "pong"
         # 会话已登记
         key = build_session_key(make_event("ping").source)
-        assert gateway.store.find(key) is not None
+        assert gateway.agent.store.find(key) is not None
     finally:
         gateway.stop()
 
@@ -368,7 +374,7 @@ def test_gateway_new_command_shortcuts_loop(session_store):
     try:
         reply = gateway.ask(make_event("/new"), timeout=10)
         assert "已新开会话" in reply.text
-        assert len(gateway.loop.model.calls) == 0  # 斜杠命令不进 Loop
+        assert len(gateway.agent.model.calls) == 0  # 斜杠命令不进 Loop
     finally:
         gateway.stop()
 
@@ -379,7 +385,7 @@ def test_gateway_context_accumulates_across_turns(session_store):
         gateway.ask(make_event("第一句"), timeout=10)
         gateway.ask(make_event("第二句"), timeout=10)
         key = build_session_key(make_event("x").source)
-        session = gateway.store.find(key)
+        session = gateway.agent.store.find(key)
         # user/assistant 各两条，上下文在累积
         assert [m.role for m in session.messages] == ["user", "assistant", "user", "assistant"]
     finally:
@@ -397,20 +403,16 @@ def test_gateway_same_session_key_serialized(session_store):
         t1.start(); t2.start(); t1.join(); t2.join()
         assert len(replies) == 2
         key = build_session_key(make_event("x").source)
-        session = gateway.store.find(key)
+        session = gateway.agent.store.find(key)
         assert session.message_count == 4  # 两轮完整落进同一 session，无交叉
     finally:
         gateway.stop()
 
 
-class _ScriptedLoop:
+class _ScriptedModel:
     """按文本回显的 Loop；gated 文本会卡住，直到测试放行。"""
 
-    agent_id = "main"
-    action = None
-    model = None
-    tools = None
-    skills = None
+    name = "scripted"
 
     def __init__(self, *, gated: str | None = None, delay: float = 0.0):
         self.gated = gated
@@ -420,20 +422,16 @@ class _ScriptedLoop:
         self.order: list[str] = []
         self._lock = threading.Lock()
 
-    def run_turn(self, session, user_message, **kwargs):
-        user_message.trajectory_id = uuid.uuid4().hex[:12]
-        session.add_message(user_message)
-        if user_message.content_text == self.gated:
+    def chat(self, messages, tools=None, **kwargs):
+        text = next(message["content"] for message in reversed(messages) if message["role"] == "user")
+        if text == self.gated:
             self.entered.set()
             self.release.wait(5)
         time.sleep(self.delay)
         with self._lock:
-            self.order.append(user_message.content_text)
-        return TurnResult(
-            final_text=f"reply:{user_message.content_text}",
-            session_id=session.session_id,
-            turn_id=user_message.trajectory_id,
-        )
+            self.order.append(text)
+        return ModelResponse(text=f"reply:{text}")
+
 
 
 def _user_event(text: str, user: str) -> InboundEvent:
@@ -444,14 +442,14 @@ def _user_event(text: str, user: str) -> InboundEvent:
 
 def _start(loop, *, store, workers: int) -> Gateway:
     from agent.core.channel.channel_cli import CliChannel
-    gateway = Gateway(loop=loop, store=store, workers=workers)
+    gateway = make_gateway(model=loop, store=store, workers=workers)
     gateway.register_channel(CliChannel())
     gateway.start()
     return gateway
 
 
 def test_concurrent_ask_each_caller_gets_its_own_reply(session_store):
-    gateway = _start(_ScriptedLoop(delay=0.05), store=session_store, workers=4)
+    gateway = _start(_ScriptedModel(delay=0.05), store=session_store, workers=4)
     replies: dict[str, str] = {}
 
     def ask(user: str) -> None:
@@ -469,7 +467,7 @@ def test_concurrent_ask_each_caller_gets_its_own_reply(session_store):
 
 
 def test_queued_turn_does_not_block_other_sessions_and_keeps_order(session_store):
-    loop = _ScriptedLoop(gated="A1")
+    loop = _ScriptedModel(gated="A1")
     gateway = _start(loop, store=session_store, workers=2)
     replies: dict[str, str] = {}
 

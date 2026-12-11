@@ -1,8 +1,20 @@
 """公开协议可独立导入，不应触发引擎、SDK 或存储装配。"""
 from pathlib import Path
+import ast
 import subprocess
 import sys
 import textwrap
+
+
+def test_configuration_definitions_stay_in_types():
+    root = Path(__file__).resolve().parents[2] / "agent"
+    misplaced = []
+    for path in (root / "core").rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name.endswith("Config"):
+                misplaced.append(f"{path.relative_to(root)}:{node.lineno} {node.name}")
+    assert not misplaced, misplaced
 
 
 def test_contracts_import_without_loading_implementations():
@@ -15,11 +27,6 @@ def test_contracts_import_without_loading_implementations():
         for module in pkgutil.walk_packages(agent.types.__path__, agent.types.__name__ + '.'):
             importlib.import_module(module.name)
 
-        config_modules = {
-            'agent.core', 'agent.core.config',
-            'agent.core.memory', 'agent.core.memory.config',
-            'agent.core.perception', 'agent.core.perception.config',
-        }
         forbidden = []
         for name in sys.modules:
             if name.startswith((
@@ -29,7 +36,7 @@ def test_contracts_import_without_loading_implementations():
                 'httpx', 'openai', 'claude_agent_sdk', 'lark_oapi',
             )):
                 forbidden.append(name)
-            elif name.startswith('agent.core') and name not in config_modules:
+            elif name.startswith('agent.core'):
                 forbidden.append(name)
         assert not forbidden, forbidden
     """)

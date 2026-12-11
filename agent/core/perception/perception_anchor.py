@@ -16,19 +16,14 @@ from pydantic import ValidationError
 from agent.types.context import Anchor, AnchorFact, ANCHOR_SECTIONS, render_anchor
 from .context_item import AnchorContent, ContextItem, HistoryTurn, _LoadedContext
 from agent.types.perception.priority import Priority
-from .errors import AnchorBuildError, AnchorCompactionError, ContextBudgetExceededError
-from agent.core.prompt.anchorExtraction import anchorExtractionPrompt
+from agent.types.perception.anchor import AnchorConfig
+from .errors import AnchorBuildError, AnchorCompactionError
+from agent.types.prompt import PromptConfig
 from agent.core.prompt.renderers import render_anchor_input
 from agent.types.perception.trace import ModelCallSnapshot, normalized_usage, response_metadata
 from agent.core.model.call_options import structured_call_options
-from agent.types.perception.result import PerceptionConfig
 
 ## anchor提示词设计
-
-_ANCHOR_SPLIT_BYTES = 16 * 1024
-_ANCHOR_MAX_TURNS_PER_PART = 8
-_ANCHOR_MAX_WORKERS = 3
-
 
 @dataclass(frozen=True)
 class _AnchorCallResult:
@@ -39,7 +34,7 @@ class _AnchorCallResult:
     error: AnchorBuildError | None
 
 
-def _split_anchor_turns(turns: Sequence[dict]) -> tuple[tuple[dict, ...], ...]:
+def _split_anchor_turns(turns: Sequence[dict], config: AnchorConfig) -> tuple[tuple[dict, ...], ...]:
     """按完整轮次远粗近细切段；短输入保持一次调用。"""
     turns = tuple(turns)
     size = sum(
@@ -47,21 +42,21 @@ def _split_anchor_turns(turns: Sequence[dict]) -> tuple[tuple[dict, ...], ...]:
         + len(json.dumps(message.get("tool_calls") or [], ensure_ascii=False).encode("utf-8"))
         for turn in turns for message in turn["messages"]
     )
-    if size <= _ANCHOR_SPLIT_BYTES or len(turns) < 3:
+    if size <= config.split_threshold_bytes or len(turns) < config.split_min_turns:
         return (turns,)
     remaining = len(turns)
     recent_sizes = []
     width = 1
-    while width < _ANCHOR_MAX_TURNS_PER_PART and remaining >= 2 * width:
+    while width < config.max_turns_per_part and remaining >= 2 * width:
         recent_sizes.append(width)
         remaining -= width
         width *= 2
 
-    # 更旧历史也按八轮封顶；尾部余量过小时，平衡相邻旧段以保持远粗近细。
-    count = (remaining + _ANCHOR_MAX_TURNS_PER_PART - 1) // _ANCHOR_MAX_TURNS_PER_PART
-    older_sizes = [_ANCHOR_MAX_TURNS_PER_PART] * (count - 1)
+    # 更旧历史按配置轮数封顶；尾部余量过小时，平衡相邻旧段以保持远粗近细。
+    count = (remaining + config.max_turns_per_part - 1) // config.max_turns_per_part
+    older_sizes = [config.max_turns_per_part] * (count - 1)
     older_sizes.append(remaining - sum(older_sizes))
-    if len(older_sizes) > 1 and older_sizes[-1] < recent_sizes[-1]:
+    if len(older_sizes) > 1 and recent_sizes and older_sizes[-1] < recent_sizes[-1]:
         moved = recent_sizes[-1] - older_sizes[-1]
         older_sizes[-2] -= moved
         older_sizes[-1] += moved
@@ -143,16 +138,11 @@ def _resolve_anchor_sources(raw: dict, references: Mapping[str, tuple[str, ...]]
 class ModelAnchorBuilder:
     """使用无工具模型生成五槽 JSON，长输入在内部并发提取后逐槽合并。"""
 
-    def __init__(self, model, *, provider_max_output_tokens: int | None = None) -> None:
+    def __init__(self, model, *, config: AnchorConfig | None = None, prompt_config: PromptConfig | None = None) -> None:
         """注入模型，避免 PerceptionBuilder 自己创建远程依赖。"""
-        if provider_max_output_tokens is not None and (
-            isinstance(provider_max_output_tokens, bool)
-            or not isinstance(provider_max_output_tokens, int)
-            or provider_max_output_tokens <= 0
-        ):
-            raise ValueError("provider_max_output_tokens 必须为正整数或 None")
         self._model = model
-        self._provider_max_output_tokens = provider_max_output_tokens
+        self.config = config if config is not None else AnchorConfig()
+        self.prompts = prompt_config or PromptConfig()
         self._calls = ContextVar(f"anchor_calls_{id(self)}", default=())
 
     def begin_capture(self):
@@ -168,7 +158,7 @@ class ModelAnchorBuilder:
         turns, message_refs = _reference_turns(payload.get("new_turns") or ())
         fact_refs: dict[str, tuple[str, ...]] = {}
         existing = _reference_facts(payload.get("existing_anchor"), fact_refs)
-        parts = _split_anchor_turns(turns)
+        parts = _split_anchor_turns(turns, self.config)
         constraints = dict(payload.get("constraints") or {})
         if len(parts) == 1:
             outcome = self._call_model({
@@ -184,13 +174,10 @@ class ModelAnchorBuilder:
         jobs = [{
             "existing_anchor": None, "new_turns": part,
             "allowed_message_ids": [message["message_id"] for turn in part for message in turn["messages"]],
-            "constraints": {
-                **constraints, "phase": "extract",
-                "max_tokens": self._provider_max_output_tokens or constraints.get("max_tokens"),
-            },
+            "constraints": {**constraints, "phase": "extract"},
         } for part in parts]
         # 工作线程只返回结果；ContextVar 的写入统一留在本次 Builder 的调用线程。
-        with ThreadPoolExecutor(max_workers=min(_ANCHOR_MAX_WORKERS, len(jobs))) as pool:
+        with ThreadPoolExecutor(max_workers=min(self.config.max_workers, len(jobs))) as pool:
             outcomes = tuple(pool.map(self._call_model, jobs))
         self._record_calls(outcomes)
         groups = []
@@ -246,29 +233,21 @@ class ModelAnchorBuilder:
         failure = None
         content = None
         try:
-            requested_limit = (payload.get("constraints") or {}).get("max_tokens")
-            if (payload.get("constraints") or {}).get("phase") == "extract" and self._provider_max_output_tokens is not None:
-                requested_limit = None
-            # 无语义上限时仅采用实际服务端输出能力，不另传固定 token 上限。
-            if requested_limit is None:
-                if self._provider_max_output_tokens is None:
-                    raise ValueError("无 Anchor 输出上限时必须提供 provider_max_output_tokens")
-                output_limit = self._provider_max_output_tokens
-            else:
-                output_limit = max(256, int(requested_limit))
-                if self._provider_max_output_tokens is not None:
-                    output_limit = min(output_limit, self._provider_max_output_tokens)
+            requested_limit = (payload.get("constraints") or {}).get("max_tokens", self.config.output_token_limit)
+            # 缺省时不传这个关键字。显式 None 会被 Claude 的 kwargs.pop("max_tokens", 4096) 当成已给出的值。
+            options = dict(structured_call_options(self._model))
+            if requested_limit is not None:
+                options["max_tokens"] = requested_limit
             response = self._model.chat(
                 [
-                    {"role": "system", "content": anchorExtractionPrompt},
+                    {"role": "system", "content": self.prompts.anchor_prompt},
                     {
                         "role": "user",
                         "content": render_anchor_input(payload),
                     },
                 ],
                 tools=None,
-                max_tokens=output_limit,
-                **structured_call_options(self._model),
+                **options,
             )
         except Exception as exc:
             error = str(exc)
@@ -314,7 +293,7 @@ def _parse_json_object(raw: str) -> dict:
     if not isinstance(data, dict):
         raise ValueError("AnchorBuilder 输出必须是 JSON 对象")
     # Some providers wrap a single fact or group arrays under labels. Only
-    # normalize containers; strict fact fields, provenance and budget checks
+    # normalize containers; strict fact fields and provenance checks
     # still run in validate_anchor_content.
     def facts(value):
         if isinstance(value, list):
@@ -343,7 +322,7 @@ def coverage_turns(
         all_p2_turns[: already_covered + len(candidate_turns)]
     )
     if not coverage:
-        raise ContextBudgetExceededError()
+        raise AnchorCompactionError("anchor_coverage_invalid", "没有待压缩的完整历史轮次")
     if not all(turn_starts_with_user(turn) for turn in coverage):
         raise AnchorCompactionError(
             "anchor_protocol_invalid", "待压缩前缀存在没有 user 起点的历史轮次"
@@ -357,10 +336,9 @@ def try_build_anchor(
     builder: Callable[[Mapping[str, object]], Mapping[str, object]],
     coverage_turns: Sequence[HistoryTurn],
     candidate_turns: Sequence[HistoryTurn],
-    max_tokens: int | None,
-    estimate_item: Callable[[ContextItem], ContextItem],
+    config: AnchorConfig,
 ) -> tuple[Anchor | None, ContextItem | None, int, str | None]:
-    """最多调用 Builder 两次，并对结构、来源、错误和预算校验。"""
+    """按配置重试 Builder，并对结构、来源和错误校验。"""
     allowed_ids = tuple(
         item.message_id or ""
         for turn in coverage_turns
@@ -370,7 +348,7 @@ def try_build_anchor(
     existing_content = (
         anchor_content(loaded.anchor)
         if loaded.anchor is not None
-        else loaded.legacy_anchor_content
+        else None
     )
     candidate_start = len(coverage_turns) - len(candidate_turns)
     new_turns = [
@@ -380,8 +358,9 @@ def try_build_anchor(
     validation_error: str | None = loaded.anchor_error_code
     last_code: str | None = None
 
-    for attempt in range(1, 3):
-        target = None if max_tokens is None else max(1, max_tokens if attempt == 1 else max_tokens // 2)
+    for attempt in range(1, config.max_attempts + 1):
+        target = (None if config.output_token_limit is None else
+                  max(1, int(config.output_token_limit * config.retry_output_ratio ** (attempt - 1))))
         payload: dict[str, object] = {
             "existing_anchor": (
                 anchor_content_payload(existing_content)
@@ -407,19 +386,12 @@ def try_build_anchor(
                 session_id=loaded.session_id,
                 coverage_turns=coverage_turns,
             )
-            item = estimate_item(
-                context_item_from_anchor(anchor, seq=anchor_sequence(loaded.history_turns))
-            )
-            if max_tokens is not None and item.token_estimate > max_tokens:
-                raise AnchorBuildError(
-                    "anchor_too_large",
-                    f"Anchor cost {item.token_estimate} > limit {max_tokens}",
-                )
+            item = context_item_from_anchor(anchor, seq=anchor_sequence(loaded.history_turns))
             return anchor, item, attempt, None
         except AnchorBuildError as exc:
             last_code = exc.code
             validation_error = f"{exc.code}: {exc.detail or str(exc)}"
-    return None, None, 2, last_code or "anchor_output_invalid"
+    return None, None, config.max_attempts, last_code or "anchor_output_invalid"
 
 
 def turn_starts_with_user(turn: HistoryTurn) -> bool:
@@ -670,10 +642,3 @@ def context_item_from_anchor(anchor: Anchor, *, seq: int) -> ContextItem:
         message={"role": "system", "content": render_anchor(anchor)},
         seq=seq,
     )
-
-
-def anchor_token_limit(cap: int, *, ratio: float | None = None) -> int:
-    """返回 Anchor 的动态比例上限。默认是输入预算的 15%。"""
-    defaults = PerceptionConfig()
-    ratio = defaults.anchor_budget_ratio if ratio is None else ratio
-    return max(1, int(cap * ratio))

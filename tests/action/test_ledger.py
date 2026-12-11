@@ -1,5 +1,7 @@
 import pytest
-from agent.types.action.execution import ToolContext, ActionItem, digest
+from agent.types.action.execution import ActionItem, digest
+from agent.core.action.context import ActionContext
+from agent.types.tools import ToolInvocationContext
 from agent.types.action.policy import Toolset
 from agent.core.action.storage.migrations import schema_directory
 from agent.core.action.storage.tool_store import SqliteToolLedgerStore, ActionConflictError
@@ -11,7 +13,7 @@ def test_ledger_claims_are_persistent_and_success_cannot_be_reset(tmp_path):
     path = tmp_path / "agent.db"
     storage = RuntimeStorage.open(path, extra_schema_dirs=(schema_directory(),))
     ledger = SqliteToolLedgerStore(storage.db)
-    context = ToolContext(scope_key="u", session_id="s", turn_id="t", source_message_id="m", toolset=Toolset())
+    context = ActionContext(invocation=ToolInvocationContext(session_id="s", turn_id="t", source_message_id="m"), toolset=Toolset())
     req = ToolCallRequest(id="call", name="pay", arguments={"obligation": "E0007"})
     item = ActionItem(entry_id="a", idempotency_key="pay:E0007", tool_name="pay", scope_key="u",
                       effect="external", input_hash=digest(req.arguments), resource_ref="payroll:E0007")

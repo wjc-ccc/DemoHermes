@@ -1,0 +1,37 @@
+{
+  "gateway_config": {
+    "workers": 4,
+    "ask_timeout": 180
+  },
+  "loop_config": {
+    "max_iterations": 100,
+    "model_retries": 3,
+    "retry_backoff_seconds": 1
+  },
+  "perception_config": {
+    "anchor_config": {
+      "compression_trigger_tokens": 200000,
+      "keep_recent_turns": 4,
+      "max_workers": 2
+    }
+  },
+  "memory_context_config": {
+    "experience_limit": 5
+  },
+  "memory_extraction_config": {
+    "fragment_max_chars": 12000,
+    "fragment_overlap_cap": 256
+  },
+  "memory_review_config": {
+    "lease_seconds": 45,
+    "poll_interval": 1,
+    "backoff_seconds": 90
+  },
+  "memory_validation_config": {
+    "max_keywords": 10
+  },
+  "bash_config": {
+    "default_timeout_ms": 90000,
+    "max_timeout_ms": 300000
+  }
+}

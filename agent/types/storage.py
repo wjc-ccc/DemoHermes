@@ -14,50 +14,6 @@ class ArchivedMessage:
     content_text: str
     created_at: float
 
-@dataclass(frozen=True)
-class Job:
-    id: str
-    job_type: str
-    handler_version: str
-    session_id: str | None
-    turn_id: str | None
-    dedupe_key: str
-    input_hash: str
-    input: dict[str, Any]
-    status: str
-    revision: int
-    attempt_count: int
-    created_at: int
-    available_at: int
-    lease_owner: str | None = None
-    lease_token: str | None = None
-    lease_expires_at: int | None = None
-    last_error: str | None = None
-    result: dict[str, Any] | None = None
-
-
-@dataclass(frozen=True)
-class MemoryReviewCommitResult:
-    job_id: str
-    trace_id: str
-    user_item_count: int
-    idempotent: bool = False
-
-
-@dataclass(frozen=True)
-class MemoryMutationReceipt:
-    item_id: str
-    revision: int
-    content_hash: str
-
-
-@dataclass(frozen=True)
-class TurnCommitResult:
-    turn_id: str
-    persisted: bool
-    mutations: tuple[MemoryMutationReceipt, ...] = ()
-
-
 class AuditEntry(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -71,3 +27,18 @@ class AuditEntry(BaseModel):
     reason: str = ""
     admitted: bool = True
     scope_key: str = ""
+
+
+from dataclasses import dataclass
+from pydantic import Field, model_validator
+from agent.types.config import PolicyConfig, PositiveInt, PositiveFloat
+
+
+class StorageConfig(PolicyConfig):
+    database_filename: str = "agent.db"
+    timeout_seconds: PositiveFloat = 5.0
+    list_limit: PositiveInt = 100
+    memory_list_limit: PositiveInt = 50
+    debug_session_default_limit: PositiveInt = 100
+    max_job_list_limit: PositiveInt = 1000
+    debug_session_limit: PositiveInt = 500

@@ -29,6 +29,4 @@ class UserCardStatus(str, Enum):
     ACTIVE = "active"
     SUPERSEDED = "superseded"
     DELETED = "deleted"
-    EXPIRED = "expired"
-    CONFLICTED = "conflicted"
-    QUARANTINED = "quarantined"
+    DISABLED = "disabled"

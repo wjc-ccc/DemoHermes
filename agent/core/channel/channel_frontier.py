@@ -36,7 +36,7 @@ class FrontierChannel(BaseChannel):
         return InboundEvent(
             text=str(raw.get("text", "")).strip(),
             source=self.build_source(raw),
-            channel_prompt="当前通道：Web 可视化前端。回答可使用 Markdown 格式。",
+            ephemeral_prompt=self.prompts["dm"],
         )
 
     def deliver_to_OutboundEvent(self, reply: OutboundReply) -> None:
@@ -46,7 +46,7 @@ class FrontierChannel(BaseChannel):
             self.status["error_count"] += 1
             logger.warning("frontier 出站携带错误: %s", error)
         else:
-            logger.info("frontier 出站: %s", reply.text[:80])
+            logger.info("frontier 出站: %s", reply.text[:self.policy.outbound_preview_chars])
 
     def start(self) -> None:
         self.status["start"] = True

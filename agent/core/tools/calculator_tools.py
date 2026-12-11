@@ -7,13 +7,14 @@ CalculatorTool — 四则运算计算器（测试用工具）
 """
 from __future__ import annotations
 
+from agent.types.calculator_tools import CalculatorConfig
 import ast
 import math
 import operator
 
 from agent.core.tools.base import Tool
-from agent.types.action.policy import ToolPolicy
-from agent.types.tools import ToolCallResult, ToolInvocationContext
+from agent.types.builtin_tools import CalculatorToolPolicy
+from agent.types.tools import ToolCallResult, ToolInvocationContext, tool_output
 
 # 允许的二元运算符
 _BIN_OPS = {
@@ -39,20 +40,21 @@ _FUNCS = {
 }
 
 
-def _safe_eval(node: ast.AST) -> float:
+def _safe_eval(node: ast.AST, config: CalculatorConfig | None = None) -> float:
     """递归求值 AST；遇到白名单外的节点直接抛 ValueError。"""
+    config = config or CalculatorConfig()
     if isinstance(node, ast.Expression):
-        return _safe_eval(node.body)
+        return _safe_eval(node.body, config)
     if isinstance(node, ast.Constant):
         if isinstance(node.value, (int, float)):
             return node.value
         raise ValueError(f"不支持的常量: {node.value!r}")
-    if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
-        return _BIN_OPS[type(node.op)](_safe_eval(node.left), _safe_eval(node.right))
-    if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
-        return _UNARY_OPS[type(node.op)](_safe_eval(node.operand))
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FUNCS:
-        args = [_safe_eval(a) for a in node.args]
+    if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS and type(node.op).__name__ in config.binary_operators:
+        return _BIN_OPS[type(node.op)](_safe_eval(node.left, config), _safe_eval(node.right, config))
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS and type(node.op).__name__ in config.unary_operators:
+        return _UNARY_OPS[type(node.op)](_safe_eval(node.operand, config))
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FUNCS and node.func.id in config.functions:
+        args = [_safe_eval(a, config) for a in node.args]
         return _FUNCS[node.func.id](*args)
     raise ValueError(f"表达式包含不允许的内容: {ast.dump(node)}")
 
@@ -73,21 +75,22 @@ class CalculatorTool(Tool):
         },
         "required": ["expression"],
     }
-    action_policy = ToolPolicy(when_to_use=description, when_not_to_use="不用于产生业务写入")
+    action_contract = CalculatorToolPolicy.action_contract
+
+    def __init__(self, *, config: CalculatorConfig | None = None):
+        self.config = config or CalculatorConfig()
 
     def execute(self, arguments: dict, *, context: ToolInvocationContext) -> ToolCallResult:
         expression = str(arguments.get("expression", "")).strip()
         if not expression:
             return ToolCallResult(ok=False, error="缺少参数 expression")
         try:
-            value = _safe_eval(ast.parse(expression, mode="eval"))
+            value = _safe_eval(ast.parse(expression, mode="eval"), self.config)
         except Exception as e:
             return ToolCallResult(ok=False, error=f"表达式无法计算: {e}")
         # 整数结果去掉 .0，阅读更友好
         if isinstance(value, float) and value.is_integer():
             value = int(value)
-        return ToolCallResult(
-            ok=True,
-            result_text=f"{expression} = {value}",
-            data={"expression": expression, "value": value},
-        )
+        return ToolCallResult(ok=True, output=tool_output(
+            f"{expression} = {value}", expression=expression, value=value,
+        ))

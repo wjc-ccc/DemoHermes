@@ -1,25 +1,16 @@
 """
-Skill — 技能数据结构 + SKILL.md 严格解析/渲染
+Skill — SKILL.md 解析与渲染
 
-技能 = 版本化、可评测、按条件选择的程序性提示词资产。
-
-SKILL.md 格式（frontmatter + 正文）：
+文件只保留启动需要的字段：
 
     ---
     name: weekly_report
     description: 把零散工作记录整理成结构化周报。当用户要求写周报时使用。
-    status: draft
-    revision: 1
-    source: generated
-    scope: cli:user:u1
-    origin_turn: 9f2a1c
-    required_tools: memory_read, calculator
+    source: system
     ---
-    （正文：执行步骤、失败处理、验证方式）
 
-解析是 fail closed 的：frontmatter 损坏、status 非法、name 与目录名不一致都会抛
-SkillParseError，由 Registry 记录并跳过——绝不把无法确认的内容默认放进模型上下文。
-唯一例外是 builtin：内置技能允许省略 status（视为 active），兼容既有内置文件。
+source 缺省为 system。source=user 时必须带通过 schema 的 owner，否则整份文件跳过。
+frontmatter 损坏或 name 与目录名不一致同样跳过，不把无法确认的内容放进上下文。
 """
 from __future__ import annotations
 
@@ -28,23 +19,11 @@ import re
 from pathlib import Path
 
 
-from agent.types.skills import Skill, SkillSource, SkillStatus
+from agent.types.skills import Skill, SkillSource, valid_user_id
 
-_SOURCES: frozenset[str] = frozenset(("builtin", "generated", "user"))
-_STATUSES: frozenset[str] = frozenset(("draft", "active", "disabled"))
+_SOURCES: frozenset[str] = frozenset(("user", "system"))
 _NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
-_FRONTMATTER_KEYS = frozenset(
-    (
-        "name",
-        "description",
-        "status",
-        "revision",
-        "source",
-        "scope",
-        "origin_turn",
-        "required_tools",
-    )
-)
+_FRONTMATTER_KEYS = frozenset(("name", "description", "source", "owner"))
 
 
 class SkillParseError(ValueError):
@@ -86,43 +65,16 @@ def _split_frontmatter(text: str, path: Path) -> tuple[dict[str, str], str]:
     return meta, text[end + 4 :].strip()
 
 
-def _parse_source(meta: dict[str, str], path: Path) -> SkillSource:
-    raw = (meta.get("source") or "").strip().lower()
-    if raw:
-        if raw not in _SOURCES:
-            raise SkillParseError(f"source 非法: {raw!r}")
-        return raw  # type: ignore[return-value]
-    return "builtin" if "builtin" in path.parts else "generated"
-
-
-def _parse_status(meta: dict[str, str], source: SkillSource) -> SkillStatus:
-    raw = (meta.get("status") or "").strip().lower()
-    if not raw:
-        # 内置技能由人工维护，允许省略；自动生成/会话写入必须显式声明
-        if source == "builtin":
-            return "active"
-        raise SkillParseError("非 builtin 技能必须显式声明 status")
-    if raw not in _STATUSES:
-        raise SkillParseError(f"status 非法: {raw!r}")
-    return raw  # type: ignore[return-value]
-
-
-def _parse_revision(meta: dict[str, str]) -> int:
-    raw = (meta.get("revision") or "1").strip()
-    try:
-        revision = int(raw)
-    except ValueError as exc:
-        raise SkillParseError(f"revision 不是整数: {raw!r}") from exc
-    if revision < 1:
-        raise SkillParseError(f"revision 必须 >= 1: {revision}")
-    return revision
-
-
-def _parse_required_tools(meta: dict[str, str]) -> tuple[str, ...]:
-    raw = meta.get("required_tools") or ""
-    return tuple(
-        item.strip() for item in re.split(r"[,\s]+", raw) if item.strip()
-    )
+def _parse_source(meta: dict[str, str]) -> tuple[SkillSource, str]:
+    raw = (meta.get("source") or "system").strip().lower()
+    if raw not in _SOURCES:
+        raise SkillParseError(f"source 非法: {raw!r}")
+    if raw == "system":
+        return "system", ""
+    owner = valid_user_id(meta.get("owner"))
+    if owner is None:
+        raise SkillParseError("user 技能必须带合法 owner")
+    return "user", owner
 
 
 def load_skill(path: Path) -> Skill:
@@ -133,7 +85,7 @@ def load_skill(path: Path) -> Skill:
     except OSError as exc:
         raise SkillParseError(f"读取失败: {path}") from exc
     meta, body = _split_frontmatter(text, path)
-    source = _parse_source(meta, path)
+    source, owner = _parse_source(meta)
     name = normalize_skill_name(meta.get("name") or path.parent.name)
     if not name or name != path.parent.name.lower():
         raise SkillParseError(
@@ -146,10 +98,6 @@ def load_skill(path: Path) -> Skill:
         description=meta.get("description", ""),
         body=body,
         path=str(path),
-        status=_parse_status(meta, source),
-        revision=_parse_revision(meta),
         source=source,
-        scope_key=meta.get("scope", ""),
-        origin_turn_id=meta.get("origin_turn", ""),
-        required_tools=_parse_required_tools(meta),
+        owner=owner,
     )

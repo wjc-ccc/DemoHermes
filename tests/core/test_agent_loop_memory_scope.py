@@ -3,13 +3,13 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
-from tests.loop_fakes import make_loop
-from agent.types.memory.scope import MemoryScope
+from tests.agent_fakes import make_agent, run_agent_turn
+from agent.types.memory.scope import IdentityScope
 from agent.types.conversation import Message, Session
 from agent.types.model import ModelResponse, ToolCallRequest
 from agent.core.tools.base import Tool
 from agent.types.tools import ToolCallResult
-from agent.core.tools.registry import ToolRegistry
+from tests.agent_fakes import ToolSet
 
 
 class _Search(Tool):
@@ -23,7 +23,7 @@ class _Search(Tool):
     def execute(self, arguments, *, context):
         with self.lock:
             self.calls.append((arguments["query"], context.memory_scope.storage_key))
-        return ToolCallResult(ok=True, result_text="[]")
+        return ToolCallResult(ok=True, output={"text": "[]"})
 
 
 class _Model:
@@ -40,14 +40,14 @@ class _Model:
 
 def test_parallel_users_pass_distinct_runtime_scope_to_memory_tools():
     search = _Search()
-    registry = ToolRegistry()
+    registry = ToolSet()
     registry.register(search)
-    loop = make_loop(model=_Model(), tools=registry)
-    scopes = (MemoryScope(tenant_id="cli", user_id="alice"),
-              MemoryScope(tenant_id="cli", user_id="bob"))
+    loop = make_agent(model=_Model(), tools=registry)
+    scopes = (IdentityScope(tenant_id="cli", user_id="alice"),
+              IdentityScope(tenant_id="cli", user_id="bob"))
 
     def run(index):
-        return loop.run_turn(
+        return run_agent_turn(loop, 
             Session(session_id=f"session-{index}"),
             Message(role="user", content_text=f"query-{index}"),
             memory_scope=scopes[index],

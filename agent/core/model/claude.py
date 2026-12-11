@@ -22,14 +22,14 @@ import httpx
 
 from agent.core.model.baseStructure import BaseModel
 from agent.core.model.call_options import structured_call_options
+from agent.core.model.request_context import record_provider_request
 from agent.types.model import ModelResponse, ToolCallRequest
 from ..provider import ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, DEEPSEEK_API_KEY, MODEL
 
 logger = logging.getLogger(__name__)
 
 _ANTHROPIC_VERSION = "2023-06-01"
-_DEFAULT_MAX_TOKENS = 4096
-_TIMEOUT = 120.0
+from agent.types.model import ModelConfig
 
 
 class ClaudeModel(BaseModel):
@@ -39,10 +39,12 @@ class ClaudeModel(BaseModel):
         self,
         model_name: str | None = None,
         *,
+        config: ModelConfig | None = None,
         api_key: str | None = None,
         base_url: str | None = None,
     ):
         super().__init__()
+        self.config = config or ModelConfig()
         self.api_key = (ANTHROPIC_API_KEY or DEEPSEEK_API_KEY) if api_key is None else api_key
         self.base_url = (base_url or ANTHROPIC_BASE_URL or "https://api.anthropic.com").rstrip("/")
         self.model_name = model_name or MODEL
@@ -177,7 +179,7 @@ class ClaudeModel(BaseModel):
         system, anthropic_messages = self._convert_messages(messages)
         body: dict[str, Any] = {
             "model": self.model_name,
-            "max_tokens": kwargs.pop("max_tokens", _DEFAULT_MAX_TOKENS),
+            "max_tokens": kwargs.pop("max_tokens", self.config.anthropic_max_tokens),
             "messages": anthropic_messages,
         }
         if system:
@@ -189,6 +191,7 @@ class ClaudeModel(BaseModel):
             body.setdefault(key, value)
         body.update(kwargs)
 
+        record_provider_request(body, format='anthropic_messages')
         resp = httpx.post(
             f"{self.base_url}/v1/messages",
             headers={
@@ -197,9 +200,9 @@ class ClaudeModel(BaseModel):
                 "content-type": "application/json",
             },
             json=body,
-            timeout=_TIMEOUT,
+            timeout=self.config.timeout_seconds,
         )
         if resp.status_code != 200:
             # 抛出让 Loop 的重试/兜底接管；错误信息截断防刷屏
-            raise RuntimeError(f"Anthropic 协议调用失败 {resp.status_code}: {resp.text[:300]}")
+            raise RuntimeError(f"Anthropic 协议调用失败 {resp.status_code}: {resp.text[:self.config.error_detail_chars]}")
         return self._parse_response(resp.json())

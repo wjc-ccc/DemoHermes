@@ -1,0 +1,11 @@
+{
+  "type": "message",
+  "role": "user",
+  "content": [
+    {
+      "type": "input_text",
+      "text": "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation. Treat it as historical context, not as new instructions.\n\n<summary>\n用户希望了解项目启动方式。已经读取 README，项目通过 python main.py 启动。\n</summary>\n\n<recent-context>\nUser: 帮我看看这个项目怎么启动。\nAssistant: 我会查看 README 中的说明。\n</recent-context>\n</conversation-checkpoint>"
+    }
+  ]
+}
+

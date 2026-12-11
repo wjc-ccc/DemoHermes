@@ -48,13 +48,10 @@ logger = logging.getLogger(__name__)
 TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 GATEWAY_URL = "https://api.sgroup.qq.com/gateway"
 API_BASE = "https://api.sgroup.qq.com"
-MEDIA_DOMAINS = ("qq.com", "qq.com.cn", "gtimg.cn", "qpic.cn")
 
 # 只订阅群聊 @ 与单聊（C2C）；频道消息未实现处理，不订阅
 INTENTS = 1 << 25
 
-RECONNECT_BACKOFF = [2, 5, 10, 30, 60]  # 秒，对齐 Hermes
-_MAX_RECONNECT_ATTEMPTS = 100
 
 # 致命 close code：机器人下线/封禁，重连无意义
 _FATAL_CLOSE_CODES = {4914, 4915}
@@ -71,10 +68,6 @@ class QQChannel(BaseChannel):
     env_map = {"app_id": "QQ_APP_ID", "client_secret": "QQ_CLIENT_SECRET"}
     deps = ("httpx", "websockets.sync.client")
     install_hint = "pip install httpx websockets"
-    prompts = {
-        "dm": "当前通道：QQ 私聊。回答简洁即可。",
-        "group": "当前通道：QQ 群聊。回答简洁，不要用过多 Markdown 格式。",
-    }
 
     def __init__(self, config: dict | None = None) -> None:
         super().__init__(config)
@@ -85,7 +78,7 @@ class QQChannel(BaseChannel):
         self._token_expire_at = 0.0
         self._session_id = ""
         self._last_seq = 0
-        self._heartbeat_interval = 41.25  # 秒，Hello 下发后覆盖
+        self._heartbeat_interval = self.policy.qq.heartbeat_interval  # Hello 下发后覆盖
         self._ws = None
 
     # ================= 生命周期 =================
@@ -122,7 +115,7 @@ class QQChannel(BaseChannel):
             return self._token
         data = self._post(TOKEN_URL, {"appId": self.app_id, "clientSecret": self.client_secret})
         self._token = str(data["access_token"])
-        self._token_expire_at = time.time() + int(data.get("expires_in", 7200)) - 60
+        self._token_expire_at = time.time() + int(data.get("expires_in", self.policy.qq.token_lifetime)) - self.policy.qq.token_refresh_margin
         return self._token
 
     def _gateway_url(self) -> str:
@@ -156,7 +149,7 @@ class QQChannel(BaseChannel):
         return {"op": 1, "d": self._last_seq or None}
 
     def _next_backoff(self, attempt: int) -> float:
-        return float(RECONNECT_BACKOFF[min(attempt, len(RECONNECT_BACKOFF) - 1)])
+        return float(self.policy.qq.reconnect_backoff[min(attempt, len(self.policy.qq.reconnect_backoff) - 1)])
 
     def _handle_payload(self, payload: dict) -> str | None:
         """处理一帧 wss 消息；需要断开重连时返回 "reconnect"。"""
@@ -174,7 +167,7 @@ class QQChannel(BaseChannel):
                 self.ingest(self._message_to_raw(d, _MESSAGE_EVENTS[t]))
             return None
         if op == 10:  # Hello
-            self._heartbeat_interval = (payload.get("d") or {}).get("heartbeat_interval", 41250) / 1000
+            self._heartbeat_interval = (payload.get("d") or {}).get("heartbeat_interval", self.policy.qq.heartbeat_interval * 1000) / 1000
             return None
         if op in (7, 9):  # Reconnect / Invalid Session
             self.status["connected"] = False
@@ -190,7 +183,7 @@ class QQChannel(BaseChannel):
         from websockets.sync.client import connect
 
         attempt = 0
-        while not self._stop_event.is_set() and attempt < _MAX_RECONNECT_ATTEMPTS:
+        while not self._stop_event.is_set() and attempt < self.policy.qq.max_reconnect_attempts:
             try:
                 self._connect_and_listen(connect)
                 attempt = 0  # 正常断开（对端要求重连）后重置退避
@@ -218,7 +211,7 @@ class QQChannel(BaseChannel):
         url = self._gateway_url()
         with connect(url) as ws:
             self._ws = ws
-            hello = json.loads(ws.recv(timeout=60))
+            hello = json.loads(ws.recv(timeout=self.policy.qq.hello_timeout))
             self._handle_payload(hello)  # op10 → heartbeat_interval
             if self._session_id and self._last_seq:
                 ws.send(json.dumps(self._build_resume()))
@@ -233,7 +226,7 @@ class QQChannel(BaseChannel):
     def _start_heartbeat(self, ws) -> None:
         def _beat() -> None:
             while self._ws is ws:
-                if self._stop_event.wait(max(self._heartbeat_interval * 0.8, 1.0)):
+                if self._stop_event.wait(max(self._heartbeat_interval * self.policy.qq.heartbeat_ratio, self.policy.qq.minimum_heartbeat_interval)):
                     return
                 try:
                     ws.send(json.dumps(self._build_heartbeat()))
@@ -284,7 +277,7 @@ class QQChannel(BaseChannel):
                 user_id=str(raw.get("user_id", "")),
                 reply_to_message_id=raw.get("message_id") or None,
             ),
-            channel_prompt=self.prompts[raw["chat_type"]],
+            ephemeral_prompt=self.prompts[raw["chat_type"]],
         )
 
     def _load_attachment(self, attachment: dict, index: int) -> ContentPart | str:
@@ -295,9 +288,9 @@ class QQChannel(BaseChannel):
         content_type = str(attachment.get("content_type") or "")
         if (content_type or mimetypes.guess_type(name)[0] or "").startswith(("audio/", "video/")):
             return f"[暂不支持音视频附件: {name or f'attachment-{index}'}]"
-        data = download_media(url, client=self._http_client(), allowed_domains=MEDIA_DOMAINS)
+        data = download_media(url, client=self._http_client(), allowed_domains=self.policy.qq.media_domains, config=self.policy.media)
         return save_media_bytes(
-            data, channel=self.name, file_name=name, mime_type=content_type,
+            data, config=self.policy.media, channel=self.name, file_name=name, mime_type=content_type,
             fallback_name=f"attachment-{index}",
         )
 

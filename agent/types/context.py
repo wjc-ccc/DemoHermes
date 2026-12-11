@@ -1,7 +1,7 @@
 """context 数据契约。"""
 from __future__ import annotations
-from typing import Literal, Protocol, Sequence
-from pydantic import BaseModel, ConfigDict, Field, model_validator, computed_field
+from typing import Literal
+from pydantic import BaseModel, ConfigDict, Field
 
 
 # **** Anchor ****
@@ -54,45 +54,13 @@ class AdmissionVerdict(BaseModel):
     message_id: str = Field(min_length=1)
     tool_call_id: str = ""
     action: Literal["keep", "trim", "defer"] = "keep"
-    score: float = Field(default=1.0, ge=0.0, le=1.0)
-    source: Literal["rule", "judge", "prior"] = "prior"
+    score: float = Field(ge=0.0, le=1.0)
+    # rule/prior 只用于读取旧会话；新准入仅生成判官定案。
+    source: Literal["rule", "judge", "prior"]
     reason: str = ""
     kind: str | None = None
     still_needed: float | None = None
     missed: bool = False
-
-
-class ContextBudget(BaseModel):
-    """模型总窗口与输出预留组成的不可变输入预算。"""
-
-    model_config = ConfigDict(frozen=True)
-
-    model_context_tokens: int
-    reserved_output_tokens: int
-
-    @model_validator(mode="after")
-    def _check_invariant(self) -> "ContextBudget":
-        """保证总窗口严格大于正数输出预留，避免产生无效输入预算。"""
-        if not (self.model_context_tokens > self.reserved_output_tokens > 0):
-            raise ValueError(
-                "必须满足 model_context_tokens > reserved_output_tokens > 0"
-            )
-        return self
-
-    @computed_field
-    @property
-    def max_input_tokens(self) -> int:
-        """返回 Perception 真正可使用的输入额度。"""
-        return self.model_context_tokens - self.reserved_output_tokens
-
-
-## token估计 用于计算token消耗（或许未来英爱删减掉）
-class TokenEstimator(Protocol):
-    """模型 tokenizer 与测试固定成本估算器共同满足的内部 seam。"""
-
-    def estimate_messages(self, messages: Sequence[dict]) -> int:
-        """估算一批最终模型消息占用的输入 token。"""
-        ...
 
 
 ## anchor实际prompt传入（结构化 -> 提示词）

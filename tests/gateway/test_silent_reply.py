@@ -1,10 +1,13 @@
 """回复正文为 SILENT_REPLY 时不投递 channel，但同步等待者照常拿到回复、该轮照常落库。"""
+from tests.agent_fakes import make_gateway
 from agent.core.channel.baseChannel import BaseChannel
-from agent.core.gateway.gateway import SILENT_REPLY, Gateway
+from agent.core.gateway.gateway import Gateway
+from agent.types.prompt import PromptConfig
+SILENT_REPLY = PromptConfig().silent_reply
 from agent.core.gateway.session_key import build_session_key
 from agent.types.channel import InboundEvent, SessionSource
 from agent.types.model import ModelResponse
-from tests.loop_fakes import make_loop
+from tests.agent_fakes import make_agent
 
 
 class _Model:
@@ -36,7 +39,7 @@ class _Channel(BaseChannel):
 
 def test_silent_reply_skips_delivery_only(session_store):
     source = SessionSource(channel="feishu", chat_id="oc_1", chat_type="dm", user_id="ou_1")
-    gateway = Gateway(loop=make_loop(model=_Model([f"  {SILENT_REPLY}\n", "正常回复"])),
+    gateway = make_gateway(agent=make_agent(model=_Model([f"  {SILENT_REPLY}\n", "正常回复"])),
                       store=session_store, workers=1)
     channel = _Channel()
     gateway.register_channel(channel)

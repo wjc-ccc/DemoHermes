@@ -27,3 +27,19 @@ class ModelResponse(PydanticModel):
     @property
     def has_tool_calls(self) -> bool:
         return len(self.tool_calls) > 0
+
+
+from dataclasses import dataclass
+from pydantic import Field, model_validator
+from agent.types.config import PolicyConfig, PositiveInt, PositiveFloat, NonNegativeInt
+
+
+class ModelConfig(PolicyConfig):
+    error_detail_chars: PositiveInt = 300
+    timeout_seconds: PositiveFloat = 120.0
+    anthropic_max_tokens: PositiveInt = 4096
+    # OpenAI SDK defaults, now explicit and configurable.
+    openai_timeout_seconds: PositiveFloat = 600.0
+    openai_max_retries: NonNegativeInt = 2
+    disable_structured_thinking: bool = True
+    structured_model_prefixes: tuple[str, ...] = ("deepseek",)

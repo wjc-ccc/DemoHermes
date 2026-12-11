@@ -5,46 +5,34 @@
 """
 from __future__ import annotations
 
+import copy
+from agent.types.file_tools import FileToolsConfig
 import json
 import os
 from pathlib import Path
 
 from agent.core.tools.base import Tool
 from agent.core.tools.local_support import (
-    GLOB_LIMIT,
-    IMAGE_SUFFIXES,
-    READ_PAGE_LINES,
     absolute_path,
     cwd_for,
     expand_braces,
     has_full_read,
     mark_full_read,
 )
-from agent.types.action.policy import ToolPolicy
-from agent.types.tools import ToolCallResult, ToolInvocationContext
+from agent.types.builtin_tools import ReadFileToolPolicy, WriteFileToolPolicy, EditFileToolPolicy, GlobToolPolicy
+from agent.types.tools import ToolCallResult, ToolInvocationContext, tool_output
 
 
-def _read_policy(when: str, when_not: str, timeout: float) -> ToolPolicy:
-    return ToolPolicy(
-        when_to_use=when,
-        when_not_to_use=when_not,
-        effect="read",
-        risk="low",
-        max_calls_per_turn=64,
-        timeout_s=timeout,
-    )
-
-
-def _write_policy(when: str, when_not: str, timeout: float) -> ToolPolicy:
-    return ToolPolicy(
-        when_to_use=when,
-        when_not_to_use=when_not,
-        effect="write",
-        risk="medium",
-        idempotency="non_idempotent",
-        max_calls_per_turn=64,
-        timeout_s=timeout,
-    )
+class FileTool(Tool):
+    def __init__(self, *, config: FileToolsConfig | None = None):
+        self.config = config or FileToolsConfig()
+        self.parameters = copy.deepcopy(self.parameters)
+        if self.name == "read_file":
+            self.parameters["properties"]["limit"].update(default=self.config.read_page_lines,
+                description=f"最多返回的行数，默认 {self.config.read_page_lines}")
+            self.description = self.description.replace("2000", str(self.config.read_page_lines))
+        if self.name == "glob":
+            self.description = self.description.replace("100", str(self.config.glob_limit))
 
 
 def _fail(message: str) -> ToolCallResult:
@@ -58,12 +46,12 @@ def _atomic_write(path: Path, data: bytes) -> None:
     os.replace(temporary, path)
 
 
-def _read_text(path: Path) -> str | ToolCallResult:
+def _read_text(path: Path, config: FileToolsConfig) -> str | ToolCallResult:
     try:
         raw = path.read_bytes()
     except OSError as exc:
         return _fail(f"无法读取文件: {exc}")
-    if b"\0" in raw[:8192]:
+    if b"\0" in raw[:config.binary_probe_bytes]:
         return _fail("该文件不是 UTF-8 文本。请用 bash 处理，不要用 read_file 或 edit_file。")
     try:
         return raw.decode("utf-8-sig")
@@ -71,9 +59,9 @@ def _read_text(path: Path) -> str | ToolCallResult:
         return _fail("该文件不是 UTF-8。read_file 和 edit_file 不会改写它。请用 bash 按原编码修改。")
 
 
-def _page(arguments: dict) -> tuple[int, int] | ToolCallResult:
+def _page(arguments: dict, config: FileToolsConfig) -> tuple[int, int] | ToolCallResult:
     offset = arguments.get("offset", 1)
-    limit = arguments.get("limit", READ_PAGE_LINES)
+    limit = arguments.get("limit", config.read_page_lines)
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 1:
         return _fail("offset 必须是从 1 开始的整数。")
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
@@ -81,7 +69,7 @@ def _page(arguments: dict) -> tuple[int, int] | ToolCallResult:
     return offset, limit
 
 
-class ReadFileTool(Tool):
+class ReadFileTool(FileTool):
     name = "read_file"
     description = (
         "读取本机文本文件，并带上行号。file_path 必须是绝对路径。"
@@ -99,17 +87,13 @@ class ReadFileTool(Tool):
         },
         "required": ["file_path"],
     }
-    action_policy = _read_policy(
-        "需要查看文件的具体内容时使用",
-        "不要用它列目录、按文件名搜索或按内容搜索",
-        60,
-    )
+    action_contract = ReadFileToolPolicy.action_contract
 
     def execute(self, arguments: dict, *, context: ToolInvocationContext) -> ToolCallResult:
         located = absolute_path(arguments.get("file_path"))
         if isinstance(located, str):
             return _fail(located)
-        page = _page(arguments)
+        page = _page(arguments, self.config)
         if isinstance(page, ToolCallResult):
             return page
         offset, limit = page
@@ -121,13 +105,13 @@ class ReadFileTool(Tool):
         except OSError as exc:
             return _fail(f"无法访问路径: {exc}")
         suffix = located.suffix.lower()
-        if suffix in IMAGE_SUFFIXES:
+        if suffix in self.config.image_suffixes:
             return _fail("这是图片。当前工具结果只有文本，请用 bash 处理该文件。")
         if suffix == ".pdf":
             return _fail("这是 PDF。当前工具结果只有文本，请用 bash 处理该文件。")
         if suffix == ".ipynb":
             return self._notebook(located, context)
-        loaded = _read_text(located)
+        loaded = _read_text(located, self.config)
         if isinstance(loaded, ToolCallResult):
             return loaded
         lines = loaded.splitlines()
@@ -136,11 +120,10 @@ class ReadFileTool(Tool):
             if offset > 1:
                 return _fail(f"偏移 {offset} 已超过文件末尾。该文件是空的。")
             mark_full_read(context.session_id, located)
-            return ToolCallResult(
-                ok=True,
-                result_text=f"文件：{resolved}\n文件存在，但内容为空。",
-                data={"file_path": resolved, "full_read": True, "line_count": 0},
-            )
+            return ToolCallResult(ok=True, output=tool_output(
+                f"文件：{resolved}\n文件存在，但内容为空。",
+                file_path=resolved, full_read=True, line_count=0,
+            ))
         if offset > len(lines):
             return _fail(f"偏移 {offset} 已超过文件末尾。该文件共 {len(lines)} 行。")
         chunk = lines[offset - 1 : offset - 1 + limit]
@@ -155,14 +138,13 @@ class ReadFileTool(Tool):
                 f"\nPARTIAL view：已返回第 {offset}-{offset + len(chunk) - 1} 行，共 {len(lines)} 行。"
                 f"用 offset={next_offset} 继续读取。这次阅读是部分视图，不能作为 edit_file 或 write_file 的依据。"
             )
-        return ToolCallResult(
-            ok=True,
-            result_text=f"文件：{resolved}\n{numbered}{notice}",
-            data={"file_path": resolved, "full_read": full, "line_count": len(lines), "offset": offset},
-        )
+        return ToolCallResult(ok=True, output=tool_output(
+            f"文件：{resolved}\n{numbered}{notice}",
+            file_path=resolved, full_read=full, line_count=len(lines), offset=offset,
+        ))
 
     def _notebook(self, path: Path, context: ToolInvocationContext) -> ToolCallResult:
-        loaded = _read_text(path)
+        loaded = _read_text(path, self.config)
         if isinstance(loaded, ToolCallResult):
             return loaded
         try:
@@ -179,14 +161,13 @@ class ReadFileTool(Tool):
         mark_full_read(context.session_id, path)
         resolved = str(path.resolve())
         body = "\n".join(blocks) if blocks else "笔记本没有单元格。"
-        return ToolCallResult(
-            ok=True,
-            result_text=f"文件：{resolved}\n{body}",
-            data={"file_path": resolved, "full_read": True, "cells": len(cells)},
-        )
+        return ToolCallResult(ok=True, output=tool_output(
+            f"文件：{resolved}\n{body}",
+            file_path=resolved, full_read=True, cells=len(cells),
+        ))
 
 
-class WriteFileTool(Tool):
+class WriteFileTool(FileTool):
     name = "write_file"
     description = (
         "新建文件，或用完整内容覆盖已有文件。不追加。"
@@ -202,11 +183,7 @@ class WriteFileTool(Tool):
         },
         "required": ["file_path", "content"],
     }
-    action_policy = _write_policy(
-        "新建文件，或在完整读过之后整文件重写",
-        "不要用它做局部替换，也不要在没读过已有文件时覆盖",
-        60,
-    )
+    action_contract = WriteFileToolPolicy.action_contract
 
     def execute(self, arguments: dict, *, context: ToolInvocationContext) -> ToolCallResult:
         located = absolute_path(arguments.get("file_path"))
@@ -221,7 +198,7 @@ class WriteFileTool(Tool):
                 return _fail("目标是目录，不能用 write_file 覆盖。")
         except OSError as exc:
             return _fail(f"无法访问路径: {exc}")
-        if exists and not has_full_read(context.session_id, located):
+        if exists and self.config.require_full_read and not has_full_read(context.session_id, located):
             return _fail("覆盖已有文件前，必须在本会话用 read_file 完整读取该绝对路径。部分视图不算。")
         try:
             _atomic_write(located, content.encode("utf-8"))
@@ -229,14 +206,10 @@ class WriteFileTool(Tool):
             return _fail(f"写入失败: {exc}")
         mark_full_read(context.session_id, located)
         resolved = str(located.resolve())
-        return ToolCallResult(
-            ok=True,
-            result_text=f"已写入 {resolved}",
-            data={"file_path": resolved},
-        )
+        return ToolCallResult(ok=True, output=tool_output(f"已写入 {resolved}", file_path=resolved))
 
 
-class EditFileTool(Tool):
+class EditFileTool(FileTool):
     name = "edit_file"
     description = (
         "对已有文本文件做精确字符串替换。file_path 必须是绝对路径。"
@@ -254,11 +227,7 @@ class EditFileTool(Tool):
         },
         "required": ["file_path", "old_string", "new_string"],
     }
-    action_policy = _write_policy(
-        "已经完整读过文件，并且只改其中一段时使用",
-        "不要用它新建文件，也不要在没读过或只读了部分视图时使用",
-        60,
-    )
+    action_contract = EditFileToolPolicy.action_contract
 
     def execute(self, arguments: dict, *, context: ToolInvocationContext) -> ToolCallResult:
         located = absolute_path(arguments.get("file_path"))
@@ -280,9 +249,9 @@ class EditFileTool(Tool):
                 return _fail("目标是目录，不能用 edit_file 修改。")
         except OSError as exc:
             return _fail(f"无法访问路径: {exc}")
-        if not has_full_read(context.session_id, located):
+        if self.config.require_full_read and not has_full_read(context.session_id, located):
             return _fail("修改前必须在本会话用 read_file 完整读取该绝对路径。部分视图不算。")
-        loaded = _read_text(located)
+        loaded = _read_text(located, self.config)
         if isinstance(loaded, ToolCallResult):
             return loaded
         newline = "\r\n" if "\r\n" in loaded else "\n"
@@ -301,14 +270,13 @@ class EditFileTool(Tool):
             return _fail(f"写入失败: {exc}")
         replaced = count if replace_all else 1
         resolved = str(located.resolve())
-        return ToolCallResult(
-            ok=True,
-            result_text=f"已替换 {replaced} 处。文件：{resolved}",
-            data={"file_path": resolved, "replacements": replaced},
-        )
+        return ToolCallResult(ok=True, output=tool_output(
+            f"已替换 {replaced} 处。文件：{resolved}",
+            file_path=resolved, replacements=replaced,
+        ))
 
 
-class GlobTool(Tool):
+class GlobTool(FileTool):
     name = "glob"
     description = (
         "按文件名模式查找文件。pattern 支持 ** 和一层花括号。"
@@ -324,11 +292,7 @@ class GlobTool(Tool):
         },
         "required": ["pattern"],
     }
-    action_policy = _read_policy(
-        "知道文件名或扩展名、要列出匹配路径时使用",
-        "不要用它读取文件内容或按文本搜索",
-        120,
-    )
+    action_contract = GlobToolPolicy.action_contract
 
     def execute(self, arguments: dict, *, context: ToolInvocationContext) -> ToolCallResult:
         pattern = arguments.get("pattern")
@@ -357,16 +321,14 @@ class GlobTool(Tool):
         except (OSError, ValueError) as exc:
             return _fail(f"glob 无法执行: {exc}")
         ordered = sorted(found.values(), key=lambda item: item.stat().st_mtime, reverse=True)
-        truncated = len(ordered) > GLOB_LIMIT
-        shown = ordered[:GLOB_LIMIT]
+        truncated = len(ordered) > self.config.glob_limit
+        shown = ordered[:self.config.glob_limit]
         if not shown:
             text = "没有匹配的文件。"
         else:
             text = "\n".join(str(item.resolve()) for item in shown)
         if truncated:
             text += "\n结果已截断为 100 条。请收窄 pattern。"
-        return ToolCallResult(
-            ok=True,
-            result_text=text,
-            data={"count": len(shown), "truncated": truncated, "root": str(root.resolve())},
-        )
+        return ToolCallResult(ok=True, output=tool_output(
+            text, count=len(shown), truncated=truncated, root=str(root.resolve()),
+        ))

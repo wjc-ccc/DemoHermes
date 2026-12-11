@@ -6,89 +6,81 @@
 """
 from __future__ import annotations
 
+from agent.types.memory.claim_evidence import MemoryEvidenceConfig
 import re
 
 
-_LATIN_TERMS = re.compile(r"[a-z0-9_./+#-]{3,}", re.IGNORECASE)
-_HAN_TERMS = re.compile(r"[\u3400-\u9fff]{2,}")
-_CLAIM_ANCHORS = re.compile(r"\b[A-Z][A-Za-z0-9_.-]{2,}\b|\b\d+(?:\.\d+)*\b")
-_GENERIC_TERMS = {"用户", "助手", "项目", "事情", "问题", "经验", "信息",
-                  "内容", "使用", "记住", "以后", "回答", "偏好"}
-
-_NEGATED_SUCCESS = re.compile(
-    r"(?:尚未|仍未|未能|没有|并未|尚无|并无|无法|没能|未|不)"
-    r"(?:找到|获得|取得|实现|达到|验证|确认|证明|证实|真正|完全|全部|任何|可以|能够|能|曾|有|一定|算作|算是){0,4}(?:成功|通过)"
-    r"|\b(?:not|never|no)\s+(?:(?:yet|been|a|any)\s+)*"
-    r"(?:success(?:ful|fully)?|passed|succeeded)\b", re.I,
-)
-_POSITIVE_OUTCOME = re.compile(r"成功|通过|\b(?:success(?:ful|fully)?|passed|succeeded)\b", re.I)
-_NEGATIVE_OUTCOME = re.compile(r"失败|报错|\b(?:failed|failure|error)\b", re.I)
 
 
-_EXPLICIT_OPENINGS = {
-    "profile": ("我叫", "我是", "我的名字", "我会", "我擅长"),
-    "stable_preference": ("以后", "请用", "我喜欢", "我偏好", "我习惯", "不要", "改成"),
-    "ongoing_fact": ("我正在", "我目前", "我的项目", "我在做", "我们正在"),
-}
+
 # 更正、遗忘等请求常以“更正一下：”“我改主意了：”开头，不能只看句首。
-_EXPLICIT_REQUESTS = ("记住", "更正", "纠正", "我改主意", "改成", "改为", "以后",
-                      "不要再", "忘掉", "忘记", "删除", "删掉", "我使用")
 
 
-def explicit_user_statement(text: str, kind: str | None = None) -> bool:
+def explicit_user_statement(text: str, kind: str | None = None, *, config: MemoryEvidenceConfig | None = None) -> bool:
     """用户原文是否明确陈述或要求修改；kind 为空时接受任一类别的句首陈述。"""
+    config = config or MemoryEvidenceConfig()
     text = text.strip()
-    if any(marker in text for marker in _EXPLICIT_REQUESTS):
+    if any(marker in text for marker in config.explicit_requests):
         return True
-    openings = _EXPLICIT_OPENINGS.get(kind, ()) if kind else tuple(
-        marker for markers in _EXPLICIT_OPENINGS.values() for marker in markers)
+    openings = config.explicit_openings.get(kind, ()) if kind else tuple(
+        marker for markers in config.explicit_openings.values() for marker in markers)
     return any(text.startswith(marker) for marker in openings)
 
 
-def experience_outcome_signals(text: str) -> tuple[bool, bool]:
+def substantive_outcome(text: str, *, config: MemoryEvidenceConfig | None = None) -> bool:
+    """通用执行状态不能单独证明卡片产生了业务收益或损害。"""
+    config = config or MemoryEvidenceConfig()
+    return bool(text.strip()) and text.strip().casefold().rstrip(".!。！") not in config.generic_outcomes
+
+
+def experience_outcome_signals(text: str, *, config: MemoryEvidenceConfig | None = None) -> tuple[bool, bool]:
     """提取轻量成败线索；先排除否定的成功表达，避免把“未找到成功方案”误判成成功。
 
     只在同一短分句中识别有限的否定形式，不跨标点吞掉后续真实成功结果。
     这是 Reviewer 与 Validator 共用的保守检查，不替代完整语义判断。
     """
-    affirmative, negated_count = _NEGATED_SUCCESS.subn("", text)
-    return bool(_POSITIVE_OUTCOME.search(affirmative)), bool(negated_count or _NEGATIVE_OUTCOME.search(text))
+    config = config or MemoryEvidenceConfig()
+    affirmative, negated_count = config.negated_success.subn("", text)
+    return bool(config.positive_outcome.search(affirmative)), bool(negated_count or config.negative_outcome.search(text))
 
 
-def has_source_overlap(claim: str, evidence: str) -> bool:
+def has_source_overlap(claim: str, evidence: str, *, config: MemoryEvidenceConfig | None = None) -> bool:
+    config = config or MemoryEvidenceConfig()
     source = evidence.casefold()
-    terms = [word.casefold() for word in _LATIN_TERMS.findall(claim)]
-    terms.extend(segment[index:index + 2] for segment in _HAN_TERMS.findall(claim)
+    terms = [word.casefold() for word in config.latin_terms.findall(claim)]
+    terms.extend(segment[index:index + 2] for segment in config.han_terms.findall(claim)
                  for index in range(len(segment) - 1))
-    return any(term not in _GENERIC_TERMS and term in source for term in terms)
+    return any(term not in config.generic_terms and term in source for term in terms)
 
 
-def explicit_source_exclusion(evidence: str) -> bool:
+def explicit_source_exclusion(evidence: str, *, config: MemoryEvidenceConfig | None = None) -> bool:
     """An explicit attribution exclusion cannot establish an opposite personal trait.
 
     A separate first-person statement remains eligible. This narrow guard does not
     decide general retention value or infer a preference from negation.
     """
-    excluded = re.search(r"(?:不能|不要)(?:把.{0,16})?(?:当(?:作|成)?|算(?:作|成)?|视为).{0,8}我(?:的|本人)"
-                         r"|(?:这|那|它|他|她|并|不).{0,6}不是我的(?:职业|偏好|口味|身份)", evidence)
-    personal = re.search(r"我(?:本人)?(?:叫|是|喜欢|偏好|习惯|擅长|不喜欢|不爱|讨厌)", evidence)
+    config = config or MemoryEvidenceConfig()
+    excluded = re.search(config.attribution_exclusion_pattern, evidence)
+    personal = re.search(config.personal_statement_pattern, evidence)
     return bool(excluded and not personal)
 
 
-def unconfirmed_capability_only(evidence: str) -> bool:
+def unconfirmed_capability_only(evidence: str, *, config: MemoryEvidenceConfig | None = None) -> bool:
     """Reject only statements wholly consisting of an unanswered capability check."""
-    clauses = [clause.strip() for clause in re.split(r"[，,。；;！？!?\n]", evidence) if clause.strip()]
-    return bool(clauses and all(re.search(r"是否|能否|(?:还|尚|仍)?(?:没有|未)验证|不确定", clause)
+    config = config or MemoryEvidenceConfig()
+    clauses = [clause.strip() for clause in re.split(config.clause_separator_pattern, evidence) if clause.strip()]
+    return bool(clauses and all(re.search(config.unconfirmed_capability_pattern, clause)
                                for clause in clauses))
 
 
-def confirmed_event_schedule(text: str) -> bool:
+def confirmed_event_schedule(text: str, *, config: MemoryEvidenceConfig | None = None) -> bool:
     """A stated fixed event schedule is scoped state, unless expressed as a preference."""
-    if re.search(r"喜欢|偏好|习惯|希望|倾向|prefer|would like", text, re.I):
+    config = config or MemoryEvidenceConfig()
+    if re.search(config.preference_pattern, text, re.I):
         return False
-    event = r"(?:例会|会议|内部讨论|讨论会|周报)"
-    return bool(re.search(event + r".{0,30}固定|固定.{0,30}" + event, text)
-                and re.search(r"周[一二三四五六日天]|星期[一二三四五六日天]|每天|每月|每年|每周", text))
+    event = config.event_pattern
+    return bool(re.search(event + config.fixed_event_pattern + event, text)
+                and re.search(config.recurrence_pattern, text))
 
 
 _HAN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
@@ -110,9 +102,12 @@ def _han_number(match: re.Match) -> str:
     return str(total + current)
 
 
-def unsupported_anchors(claim: str, evidence: str) -> tuple[str, ...]:
+def unsupported_anchors(claim: str, evidence: str, *, config: MemoryEvidenceConfig | None = None) -> tuple[str, ...]:
     # 卡片常把原文“两秒”写成“2 秒”，数字锚点也接受原文中的中文数字。
+    config = config or MemoryEvidenceConfig()
     quoted = evidence.casefold() + "\n" + _HAN_NUMBER.sub(_han_number, evidence)
-    return tuple(anchor for anchor in set(_CLAIM_ANCHORS.findall(claim))
-                 if anchor.casefold() not in quoted)
+    missing = {anchor for anchor in config.claim_anchors.findall(claim) if anchor.casefold() not in quoted}
+    source_numbers = set(config.numeric_anchors.findall(quoted))
+    missing.update(anchor for anchor in config.numeric_anchors.findall(claim) if anchor not in source_numbers)
+    return tuple(sorted(missing))
 

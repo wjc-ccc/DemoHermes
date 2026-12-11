@@ -10,8 +10,8 @@ const props = defineProps<{
 const emit = defineEmits<{ change: [value: FilterValue | undefined] }>()
 
 function label(value: FilterValue) {
-  if (value === null) return '空值'
-  if (value === '') return '空字符串'
+  if (value === null) return 'null'
+  if (value === '') return 'empty_string'
   return String(value)
 }
 
@@ -25,12 +25,12 @@ function change(event: Event) {
   <select
     class="column-filter"
     :class="{ active }"
-    :aria-label="`筛选 ${name}`"
-    :title="`按 ${name} 筛选`"
+    :aria-label="`Filter ${name}`"
+    :title="`Filter ${name}`"
     :value="active ? JSON.stringify(props.value) : ''"
     @change="change"
   >
-    <option value="">{{ name }} · 全部</option>
+    <option value="">{{ name }} · All</option>
     <option v-for="option in options" :key="JSON.stringify(option)" :value="JSON.stringify(option)">
       {{ name }} · {{ label(option) }}
     </option>

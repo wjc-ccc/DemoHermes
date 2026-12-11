@@ -1,20 +1,20 @@
 """冻结的 MemorySnapshot 在一个 turn 内保持不变。"""
 from __future__ import annotations
 
-from tests.loop_fakes import make_loop
+from tests.agent_fakes import make_agent, run_agent_turn
 from agent.core.storage.sqlite.markdown_documents import MarkdownDocuments
 from agent.core.memory.memory_context_loader import MemoryContextLoader
 from agent.types.memory.layers import MemoryLayer
-from agent.types.memory.scope import MemoryScope
+from agent.types.memory.scope import IdentityScope
 from agent.core.memory.memory_scope import ensure_scope_dir
 from agent.types.conversation import Message, Session
 from agent.core.model.baseStructure import BaseModel
 from agent.types.model import ModelResponse, ToolCallRequest
 from agent.core.tools.base import Tool
 from agent.types.tools import ToolCallResult
-from agent.core.tools.registry import ToolRegistry
+from tests.agent_fakes import ToolSet
 
-_SCOPE = MemoryScope(tenant_id="cli", user_id="u1")
+_SCOPE = IdentityScope(tenant_id="cli", user_id="u1")
 
 
 class _FakeModel(BaseModel):
@@ -55,12 +55,12 @@ class _ReplaceBookTool(Tool):
 
     def execute(self, arguments: dict, *, context) -> ToolCallResult:
         _replace_book(self._book, "# 偏好\n\n中途改为详细回答。\n")
-        return ToolCallResult(ok=True, result_text="已更新")
+        return ToolCallResult(ok=True, output={**({} or {}), "text": "已更新"})
 
 
 def test_loop_without_memory_snapshot_keeps_existing_behavior():
     model = _FakeModel([ModelResponse(text="你好呀")])
-    result = make_loop(model=model, event_bus=None).run_turn(
+    result = run_agent_turn(make_agent(model=model, event_bus=None), 
         Session(session_id="s1"), Message(role="user", content_text="你好")
     )
 
@@ -74,7 +74,7 @@ def test_all_model_iterations_share_one_frozen_snapshot(tmp_path):
     _replace_book(book, "# 偏好\n\n先给结论。\n")
     snapshot = MemoryContextLoader(root).freeze(_SCOPE, session_id="s1")
 
-    tools = ToolRegistry()
+    tools = ToolSet()
     tools.register(_ReplaceBookTool(book))
     model = _FakeModel(
         [
@@ -91,7 +91,7 @@ def test_all_model_iterations_share_one_frozen_snapshot(tmp_path):
         ]
     )
 
-    result = make_loop(model=model, tools=tools).run_turn(
+    result = run_agent_turn(make_agent(model=model, tools=tools), 
         Session(session_id="s1"),
         Message(role="user", content_text="记一下"),
         memory_snapshot=snapshot,
@@ -100,7 +100,7 @@ def test_all_model_iterations_share_one_frozen_snapshot(tmp_path):
     assert result.completed
     first = _memory_system_texts(model.calls[0])
     second = _memory_system_texts(model.calls[1])
-    assert first == second == [snapshot.prompt]
+    assert first == second == [snapshot.render_manual()]
     assert "先给结论" in first[0]
     assert "中途改为详细回答" not in first[0]
 
@@ -115,6 +115,6 @@ def test_next_turn_freeze_observes_book_update(tmp_path):
     _replace_book(book, "以后给详细答案。")
     second = loader.freeze(_SCOPE, session_id="s1")
 
-    assert "详细答案" not in first.prompt
-    assert "详细答案" in second.prompt
-    assert first.revisions != second.revisions
+    assert "详细答案" not in first.render_manual()
+    assert "详细答案" in second.render_manual()
+    assert first.documents[0].book.content_hash != second.documents[0].book.content_hash

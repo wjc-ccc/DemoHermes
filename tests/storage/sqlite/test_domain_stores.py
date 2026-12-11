@@ -1,32 +1,12 @@
-from __future__ import annotations
-
+"""最小卡片正文和来源的数据库往返。"""
 from agent.core.storage.sqlite.runtime_storage import RuntimeStorage
-from agent.types.memory.scope import MemoryScope
-from agent.types.memory.items import UserMemoryItem, content_sha256
-from agent.core.storage.sqlite.memory_store import SqliteMemoryStore
+from agent.types.memory.scope import IdentityScope
+from tests.memory.minimal_fixtures import card
 
 
-def test_user_memory_store_preserves_item_and_keywords(tmp_path) -> None:
-    db_path = tmp_path / "agent.db"
-    store = RuntimeStorage.open(db_path).memory
-    content = "用户偏好中文回答"
-    item = UserMemoryItem(
-        item_id="memory-1",
-        kind="stable_preference",
-        source_type="user_authored",
-        source_ref="message-1",
-        scope=MemoryScope(tenant_id="cli", user_id="user-1"),
-        content=content,
-        summary=content,
-        slot_key="stable_preference:assistant:response_language",
-        source_authority="user_explicit",
-        content_hash=content_sha256(content),
-        keywords=("中文", "回答"),
-    )
-
-    stored = store.put(item)
-
-    assert stored.created_at is not None
-    assert store.get("memory-1") == stored
-
-
+def test_user_memory_store_preserves_payload_keywords_and_identity(tmp_path):
+    storage=RuntimeStorage.open(tmp_path/"agent.db");scope=IdentityScope(user_id="alice")
+    item=card(storage,scope,source="original")
+    restored=RuntimeStorage.open(storage.db.path).memory.get(item.card_id)
+    assert restored==item
+    assert restored.source_refs[0].source_id=="original" and restored.scope_key==scope.storage_key

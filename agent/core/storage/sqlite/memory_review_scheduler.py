@@ -1,120 +1,101 @@
-"""持久化成功轮次的提炼节奏，并排入固定来源的批次作业。
-
-职责：按用户 scope 累计轮次，在渐进边界或重置/退出时创建作业。
-边界：只安排来源 turn ID，不读取原文、不生成卡片。
-关联：SessionStore 提交轮次时调用；MemoryReviewWorker 消费生成的作业。
-"""
+"""用原始轮次的待安排标记攒批；不复制一张轮次队列表。"""
 from __future__ import annotations
-
+import threading
 import uuid
-
-from .codec import milliseconds
-from .job_store import enqueue_job
-
-## 递进式提取按用户 scope 跨 Session 累计，间隔逐渐增加
-def _is_cadence_boundary(ordinal: int) -> bool:
-    return ordinal in (1, 3, 6, 10) or (ordinal >= 15 and (ordinal - 15) % 5 == 0)
+from .codec import dumps, milliseconds
+from .memory_jobs import enqueue_memory_job
+from agent.types.memory.review_scheduler import MemoryScheduleConfig
 
 
 class SqliteMemoryReviewScheduler:
-    def __init__(self, database, *, extractor_version: str, cadence=None):
-        self.db = database
-        self.extractor_version = extractor_version
-        self._cadence = cadence or _is_cadence_boundary
-  
-    def bootstrap(self) -> None:
-        """接管旧版已提交轮次与作业，不重复执行已经完成的提炼。"""
-        with self.db.write() as conn:
-            conn.execute(
-                "UPDATE jobs SET handler_version=?,revision=revision+1 "
-                "WHERE job_type='memory.extract' AND status<>'completed' "
-                "AND handler_version<>?",
-                (self.extractor_version, self.extractor_version),
+    def __init__(self, database, *, config=None):
+        self.db, self.config = database, config or MemoryScheduleConfig()
+        self._busy = {}
+        self._activity = {}
+        self._lock = threading.Lock()
+
+    def activity(self, scope_key, *, running, now=None):
+        now = milliseconds() if now is None else now
+        with self._lock:
+            self._busy[scope_key] = max(
+                0, self._busy.get(scope_key, 0) + (1 if running else -1)
             )
-            rows = conn.execute(
-                "SELECT t.turn_id,s.scope_key,t.finished_at FROM turns t "
-                "JOIN sessions s ON s.session_id=t.session_id "
-                "WHERE t.status='completed' ORDER BY s.scope_key,t.finished_at,t.turn_id"
-            ).fetchall()
-            ordinals: dict[str, int] = {}
-            for turn_id, scope_key, _ in rows:
-                ordinals[scope_key] = ordinals.get(scope_key, 0) + 1
-                if conn.execute(
-                    "SELECT 1 FROM memory_review_turns WHERE turn_id=?", (turn_id,)
-                ).fetchone():
-                    continue
-                legacy = conn.execute(
-                    "SELECT id,status FROM jobs WHERE id=? AND job_type='memory.extract'",
-                    (turn_id,),
-                ).fetchone()
-                assignment = legacy[0] if legacy else f"legacy:{turn_id}"
-                conn.execute(
-                    "INSERT INTO memory_review_turns "
-                    "(turn_id,scope_key,ordinal,batch_job_id,created_at) VALUES (?,?,?,?,?)",
-                    (turn_id, scope_key, ordinals[scope_key], assignment, milliseconds()),
-                )
-                if legacy and legacy[1] != "completed":
-                    conn.execute(
-                        "UPDATE jobs SET handler_version=? WHERE id=?",
-                        (self.extractor_version, legacy[0]),
-                    )
+            self._activity[scope_key] = now
 
-    def record_turn(self, conn, turn) -> None:
-        if not turn.completed or turn.interrupted:
-            return
-        if conn.execute(
-            "SELECT 1 FROM memory_review_turns WHERE turn_id=?", (turn.turn_id,)
-        ).fetchone():
-            return
-        scope_key = turn.scope.storage_key
-        ordinal = conn.execute(
-            "SELECT COALESCE(MAX(ordinal),0)+1 FROM memory_review_turns WHERE scope_key=?",
-            (scope_key,),
-        ).fetchone()[0]
-        conn.execute(
-            "INSERT INTO memory_review_turns "
-            "(turn_id,scope_key,ordinal,batch_job_id,created_at) VALUES (?,?,?,?,?)",
-            (turn.turn_id, scope_key, ordinal, None, milliseconds()),
-        )
-        if self._cadence(ordinal):
-            self.flush_scope(conn, scope_key, trigger_type="cadence")
+    def idle(self, scope_key, seconds, now):
+        with self._lock:
+            if self._busy.get(scope_key, 0):
+                return False
+            observed = self._activity.get(scope_key, 0)
+        with self.db.read() as conn:
+            latest = conn.execute(
+                "SELECT coalesce(max(t.finished_at),0) FROM turns t JOIN sessions s USING(session_id) WHERE s.scope_key=?",
+                (scope_key,),
+            ).fetchone()[0]
+        return now - max(observed, latest) >= int(seconds * 1000)
 
-    def flush_scope(self, conn, scope_key: str, *, trigger_type: str = "flush"):
+    def record_turn(self, conn, scope_key, *, status):
+        if self.config.automatic and status == "completed":
+            count = conn.execute(
+                "SELECT count(*) FROM turns t JOIN sessions s USING(session_id) WHERE s.scope_key=? AND t.memory_pending=1",
+                (scope_key,),
+            ).fetchone()[0]
+            if count >= self.config.batch_turns:
+                self.flush_scope(conn, scope_key, trigger_type="cadence")
+
+    def flush_scope(self, conn, scope_key, *, trigger_type="flush"):
         rows = conn.execute(
-            "SELECT r.turn_id,t.session_id FROM memory_review_turns r "
-            "JOIN turns t ON t.turn_id=r.turn_id "
-            "WHERE r.scope_key=? AND r.batch_job_id IS NULL ORDER BY r.ordinal",
+            "SELECT t.turn_id FROM turns t JOIN sessions s USING(session_id) WHERE s.scope_key=? AND t.memory_pending=1 ORDER BY t.finished_at,t.turn_id",
             (scope_key,),
         ).fetchall()
         if not rows:
             return None
-        turn_ids = tuple(row[0] for row in rows)
-        last_turn, last_session = rows[-1]
-        identity = str(uuid.uuid5(uuid.NAMESPACE_URL,
-            "memory.extract:" + scope_key + ":" + ",".join(turn_ids)))
-        job = enqueue_job(
+        turn_ids = [row[0] for row in rows]
+        identity = str(
+            uuid.uuid5(uuid.NAMESPACE_URL, dumps(["extract", scope_key, turn_ids]))
+        )
+        job, _ = enqueue_memory_job(
             conn,
-            job_type="memory.extract",
-            handler_version=self.extractor_version,
-            session_id=last_session,
-            turn_id=last_turn,
-            job_id=identity,
-            dedupe_key=f"memory.extract:{self.extractor_version}:{identity}",
-            input={"scope_key": scope_key, "turn_ids": turn_ids, "trigger_type": trigger_type},
+            scope_key=scope_key,
+            job_type="extract",
+            identity=identity,
+            input={"trigger": trigger_type, "turn_ids": turn_ids},
         )
         conn.executemany(
-            "UPDATE memory_review_turns SET batch_job_id=? WHERE turn_id=?",
-            ((job.id, turn_id) for turn_id in turn_ids),
+            "UPDATE turns SET memory_pending=0 WHERE turn_id=?",
+            ((value,) for value in turn_ids),
         )
         return job
 
-    def flush_all(self) -> int:
+    def flush_due(self, *, now=None):
+        if not self.config.automatic:
+            return 0
+        now = milliseconds() if now is None else now
+        with self.db.read() as conn:
+            scopes = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT DISTINCT s.scope_key FROM turns t JOIN sessions s USING(session_id) WHERE t.memory_pending=1"
+                )
+            ]
+        scopes = [
+            scope for scope in scopes if self.idle(scope, self.config.idle_seconds, now)
+        ]
         with self.db.write() as conn:
-            scopes = conn.execute(
-                "SELECT DISTINCT scope_key FROM memory_review_turns "
-                "WHERE batch_job_id IS NULL ORDER BY scope_key"
-            ).fetchall()
             return sum(
-                self.flush_scope(conn, scope_key, trigger_type="shutdown") is not None
-                for (scope_key,) in scopes
+                self.flush_scope(conn, scope, trigger_type="idle") is not None
+                for scope in scopes
+            )
+
+    def flush_all(self):
+        with self.db.write() as conn:
+            scopes = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT DISTINCT s.scope_key FROM turns t JOIN sessions s USING(session_id) WHERE t.memory_pending=1"
+                )
+            ]
+            return sum(
+                self.flush_scope(conn, scope, trigger_type="shutdown") is not None
+                for scope in scopes
             )

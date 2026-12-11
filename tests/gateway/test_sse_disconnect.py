@@ -35,7 +35,8 @@ class _EventBus:
 def test_sse_connection_aborted_unsubscribes_without_escaping() -> None:
     bus = _EventBus()
     handler = object.__new__(_Handler)
-    handler.server = SimpleNamespace(gateway=SimpleNamespace(events=bus))
+    from agent.types.observability import ObservabilityConfig
+    handler.server = SimpleNamespace(gateway=SimpleNamespace(events=bus), config=ObservabilityConfig())
     handler.headers = {}
     handler.wfile = _DisconnectingWriter()
     handler.send_response = lambda _status: None

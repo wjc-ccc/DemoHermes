@@ -15,10 +15,10 @@ describe('mapEmit', () => {
   it('maps llm_request with iteration stats', () => {
     const view = mapEmit({
       type: 'llm_request',
-      data: { iteration: 2, message_count: 5, total_chars: 120 },
+      data: { iteration: 2, build_duration_ms: 5, anchor_status: "reused" },
     })
     expect(view.title).toBe('调用大模型')
-    expect(view.detail).toBe('第 2 次迭代 · 上下文 5 条消息 / 120 字符')
+    expect(view.detail).toBe('第 2 次迭代 · 构建 5 ms · 压缩 reused')
   })
 
   it('maps tool_call_result failure as step-err', () => {

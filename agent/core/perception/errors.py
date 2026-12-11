@@ -3,7 +3,7 @@ from __future__ import annotations
 
 
 class AnchorCompactionError(Exception):
-    """压缩失败且原始历史也无法安全装入窗口。"""
+    """Anchor 覆盖账本或历史协议不合法。"""
 
     def __init__(self, code: str, detail: str | None = None) -> None:
         """保存稳定错误码，并保留仅供日志诊断的细节。"""
@@ -30,12 +30,3 @@ class AnchorBuildError(Exception):
         self.code = code
         self.detail = detail
         super().__init__(detail or code)
-
-
-class ContextBudgetExceededError(Exception):
-    """永远保留的部分本身已超预算：不发送请求，向上返回稳定错误码。"""
-
-    def __init__(self, message: str = "必要上下文本身已超输入预算"):
-        """创建带稳定错误码的预算异常，供 AgentLoop 转成 TurnResult。"""
-        super().__init__(message)
-        self.error_code = "context_budget_exceeded"

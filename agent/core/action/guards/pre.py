@@ -1,8 +1,6 @@
 from jsonschema import Draft202012Validator
 from agent.types.action.execution import GateDecision, digest
 from ..policy import RISK_ORDER
-from .memory import check_memory
-from .skill import check_skill
 
 
 def approval_binding(name, arguments, context, resource_version):
@@ -36,10 +34,10 @@ class PreGuard:
             return blocked("invalid_arguments:" + ".".join(str(part) for part in errors[0].path))
         if self.catalog.contract_hash(name) != context.contract_hashes.get(name):
             return blocked("contract_drift")
-        adapter = self.catalog.get(name)["adapter"]
+        adapter = self.catalog.get(name).action_contract.adapter
         values = adapter.effective_args(arguments)
-        for guard in self.catalog.get(name)["pre_guards"]:
-            decision = guard(values, context)
+        for guard in self.catalog.get(name).action_contract.pre_guards:
+            decision = guard(values, context, replay=replay, preliminary=preliminary)
             if not isinstance(decision, GateDecision):
                 return blocked("invalid_pre_decision")
             if decision.verdict != "accept":
@@ -50,11 +48,6 @@ class PreGuard:
             return blocked("invalid_effective_arguments")
         if preliminary:
             return GateDecision(verdict="accept", layer="pre", effective_value=values)
-        if not replay:
-            reason = check_memory(values, context, adapter) if name == "memory_edit" else (
-                check_skill(values) if name == "skill_manage" else None)
-            if reason:
-                return blocked(reason)
         resource_ref, actual_version = adapter.resource(values, context)
         if policy.effect != "read" and context.target_ref:
             if resource_ref != context.target_ref:

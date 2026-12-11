@@ -14,7 +14,6 @@ class ContextItem(BaseModel):
     kind: str
     priority: Priority
     message: dict
-    token_estimate: int = 0
     is_error: bool = False
     origin_ref: str | None = None
     seq: int = 0
@@ -39,7 +38,6 @@ class _LoadedContext:
     items: tuple[ContextItem, ...]
     history_turns: tuple[HistoryTurn, ...]
     anchor: Anchor | None
-    legacy_anchor_content: AnchorContent | None
     anchor_error_code: str | None
     verdicts: dict[str, AdmissionVerdict]
 

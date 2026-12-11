@@ -1,7 +1,8 @@
 """Gateway 只在事实提交成功后唤醒 Memory reviewer。"""
+from tests.agent_fakes import make_gateway, SnapshotMemory
 from agent.core.storage.sqlite.runtime_storage import RuntimeStorage
 from agent.core.channel.channel_cli import CliChannel
-from tests.loop_fakes import make_loop
+from tests.agent_fakes import make_agent
 from agent.core.event_bus import EventBus
 from agent.core.memory.memory_context_loader import MemoryContextLoader
 from agent.types.channel import InboundEvent, SessionSource
@@ -28,12 +29,12 @@ def _event(text: str) -> InboundEvent:
 
 def test_gateway_notifies_reviewer_after_commit(tmp_path):
     observed: list[str] = []
-    gateway = Gateway(
-        loop=make_loop(model=_MockModel(), event_bus=EventBus()),
+    gateway = make_gateway(
+        agent=make_agent(model=_MockModel(), event_bus=EventBus()),
         store=RuntimeStorage.open(tmp_path / "memory.db").sessions,
-        memory_context=MemoryContextLoader(tmp_path / "memory"),
+        memory=SnapshotMemory(MemoryContextLoader(tmp_path / "memory"),
+                              on_commit=lambda turn: observed.append(turn.turn_id)),
         workers=1,
-        on_turn_committed=lambda turn: observed.append(turn.turn_id),
     )
     gateway.register_channel(CliChannel())
     gateway.start()

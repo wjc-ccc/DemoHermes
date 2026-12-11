@@ -1,6 +1,9 @@
 /** tables 类型。 */
 
+export interface ObservationModule { id: string; label: string; order: number; traces: string[] }
+
 export interface TableColumn {
+  group?: string
   description?: string
   name: string
   type: string
@@ -9,6 +12,9 @@ export interface TableColumn {
 }
 
 export interface TableSummary {
+  module_id?: string
+  module_order?: number
+  order?: number
   group?: string
   description?: string
   name: string
@@ -21,6 +27,8 @@ export interface DatabaseCatalog {
 }
 
 export interface TableCatalog {
+  modules?: ObservationModule[]
+  field_groups?: string[]
   databases: DatabaseCatalog[]
 }
 

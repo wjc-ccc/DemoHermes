@@ -31,6 +31,7 @@ from typing import Any, Callable, Iterable
 from agent.types.conversation import ContentPart
 from agent.types.channel import InboundEvent, OutboundReply
 from .dedup import TTLDedup
+from agent.types.channel import ChannelConfig
 
 logger = logging.getLogger(__name__)
 
@@ -43,11 +44,16 @@ class BaseChannel(ABC):
     optional_env_map: dict[str, str] = {}  # 非必需运行参数：配置字段名 → env 变量名
     deps: tuple[str, ...] = ()             # 启动前必须可 import 的模块
     install_hint: str = ""
-    _http_timeout: float | None = 15.0     # None 表示超时由每个请求自己指定
+    _http_timeout: float | None = ChannelConfig().http_timeout     # None 表示超时由每个请求自己指定
 
     def __init__(self, config: dict | None = None) -> None:
         # 渠道配置由注册表一次性解析并注入；CLI / Frontier 无需配置。
         self.config: dict = dict(config or {})
+        self.policy = self.config.pop("policy", None) or ChannelConfig()
+        if not isinstance(self.policy, ChannelConfig):
+            self.policy = ChannelConfig.model_validate(self.policy)
+
+        self.prompts = self.policy.prompts.get(self.name, {})
 
         self.status: dict[str, Any] = {
             "start": False,            # 是否已启动
@@ -61,9 +67,9 @@ class BaseChannel(ABC):
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
         self._http = None  # httpx.Client，首次使用时创建
-        self._dedup = TTLDedup()
+        self._dedup = TTLDedup(config=self.policy)
         self._inbound_pool: ThreadPoolExecutor | None = None
-        self._inbound_slots = threading.BoundedSemaphore(32)
+        self._inbound_slots = threading.BoundedSemaphore(self.policy.inbound_slots)
 
     # ---- 与 Gateway 绑定 ----
     def bind_gateway(self, gateway) -> None:
@@ -118,7 +124,7 @@ class BaseChannel(ABC):
             fn(*args)
             return
         if self._inbound_pool is None:
-            self._inbound_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix=f"{self.name}-media")
+            self._inbound_pool = ThreadPoolExecutor(max_workers=self.policy.media_workers, thread_name_prefix=f"{self.name}-media")
         try:
             future = self._inbound_pool.submit(fn, *args)
         except Exception:
@@ -147,7 +153,7 @@ class BaseChannel(ABC):
         if self._http is None:
             import httpx
 
-            self._http = httpx.Client(timeout=self._http_timeout)
+            self._http = httpx.Client(timeout=None if self._http_timeout is None else self.policy.http_timeout)
         return self._http
 
     # ---- 生命周期 ----
@@ -183,7 +189,7 @@ class BaseChannel(ABC):
             self._http.close()
             self._http = None
         if self._worker is not None and self._worker is not threading.current_thread():
-            self._worker.join(timeout=1)
+            self._worker.join(timeout=self.policy.shutdown_timeout)
 
     def _close_connection(self) -> None:
         """断开平台长连接；没有长连接的渠道不用覆写。"""

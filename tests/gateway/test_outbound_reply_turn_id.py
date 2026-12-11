@@ -1,11 +1,12 @@
 """outbound_reply 应挂上本轮 turn_id，与 Loop 事件同一轮分组。"""
 from __future__ import annotations
+from tests.agent_fakes import make_gateway
 
 import time
 
 from agent.core.channel.channel_cli import CliChannel
 from agent.core.event_bus import EventBus
-from tests.loop_fakes import make_loop
+from tests.agent_fakes import make_agent
 from agent.types.channel import InboundEvent, SessionSource
 from agent.core.gateway.gateway import Gateway
 from agent.types.model import ModelResponse
@@ -24,8 +25,8 @@ class _MockModel:
 def test_outbound_reply_event_shares_turn_id_with_loop(session_store):
     bus = EventBus()
     q = bus.subscribe(maxsize=200)
-    loop = make_loop(model=_MockModel([ModelResponse(text="pong")]), event_bus=bus)
-    gw = Gateway(loop=loop, store=session_store, event_bus=bus, workers=1)
+    loop = make_agent(model=_MockModel([ModelResponse(text="pong")]), event_bus=bus)
+    gw = make_gateway(agent=loop, store=session_store, event_bus=bus, workers=1)
     gw.register_channel(CliChannel())
     gw.start()
     try:

@@ -4,11 +4,7 @@ import re
 
 
 def memory_output(cards=(), *, skipped=(), **kwargs):
-    return json.dumps({"cards": [
-        {"retention_reason": "测试中的明确长期事实或有边界的真实观察",
-         "future_use": "后续相同主题沟通或相同条件排查时使用", **card}
-        for card in cards
-    ], "skipped": list(skipped)}, **kwargs)
+    return json.dumps({"cards": list(cards), "skipped": list(skipped)}, **kwargs)
 
 
 def decode_memory_input(text):
@@ -35,17 +31,17 @@ def decode_memory_input(text):
                 turn["assistant"].append({"message_id": block["id"], "text": content})
             block = None
         elif line == "### Existing card":
-            card = {"summary": ""}
+            card = {}
         elif line == "### End card":
             cards.append(card)
             card = None
         elif card is not None:
             if line.startswith("Kind: "):
                 card["kind"] = line[6:]
-            elif line.startswith("Slot: "):
-                card["slot_key"] = None if line[6:] == "-" else line[6:]
-            elif line.startswith("> "):
-                card["summary"] += ("\n" if card["summary"] else "") + line[2:]
+            elif line.startswith("Card ID: "):
+                card["card_ref"] = line[9:]
+            elif line.startswith("{"):
+                card["payload"] = json.loads(line)
         elif block is not None and line.startswith("> "):
             block["lines"].append(line[2:])
     return {"sources": sources, "existing_cards": cards}

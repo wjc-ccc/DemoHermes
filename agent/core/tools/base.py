@@ -29,10 +29,8 @@ class Tool(ABC):
     parameters: dict = {"type": "object", "properties": {}}
 
     # action 控制层的定级由工具自己声明，装配处只做校验不代写：
-    # 未声明 action_policy 的工具不能进入受控执行路径。
-    action_policy: ToolPolicy | None = None
-    # 按 operation/action 细分的定级；键与参数里的 operation/action 取值一致。
-    action_operations: dict[str, ToolPolicy] | None = None
+    # 未声明 action_contract 的工具不能进入受控执行路径。
+    action_contract = None
 
     @abstractmethod
     def execute(self, arguments: dict, *, context: ToolInvocationContext) -> ToolCallResult:

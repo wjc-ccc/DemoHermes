@@ -1,15 +1,17 @@
-"""Own complete pending turns; keep a bounded window for completed statistics."""
+"""Quality summaries only. Operational state belongs to the session or turn."""
 from __future__ import annotations
-import copy
-import math
+from agent.types.observability import ObservabilityConfig
 import threading
 from collections import deque
 from agent.types.perception.result import PerceptionMetrics, PerceptionResult
-from agent.types.perception.trace import ModelCallSnapshot, PerceptionBuildSnapshot, PerceptionTraceSnapshot, PerceptionTurnTrace
+from agent.types.perception.trace import (ModelCallSnapshot, ModelCallSummary,
+    PerceptionBuildSummary, PerceptionTraceSnapshot, PerceptionTurnTrace)
 
 
 class PerceptionTrace:
-    def __init__(self, window: int = 100):
+    def __init__(self, window: int | None = None, *, config: ObservabilityConfig | None = None):
+        self.config = config or ObservabilityConfig()
+        window = self.config.trace_window if window is None else window
         if window < 1:
             raise ValueError("trace window must be positive")
         self._lock = threading.RLock()
@@ -27,129 +29,92 @@ class PerceptionTrace:
         self._window.append(turn.trace_id)
         self._completed = {key: value for key, value in self._completed.items() if key in self._window}
 
-    def record(self, result: PerceptionResult, *, iteration: int | None = None) -> None:
-        with self._lock:
-            previous = self._find(result.metrics.trace_id)
-            builds = previous.builds if previous else ()
-            iteration = iteration or max((b.iteration for b in builds), default=0) + 1
-            build = PerceptionBuildSnapshot(
-                iteration=iteration, messages=result.messages, records=result.records,
-                metrics=result.metrics, applied_admission_message_ids=result.applied_admission_message_ids,
-                output_token_limit=result.output_token_limit,
-            ).model_copy(deep=True)
-            builds = tuple(sorted((*[b for b in builds if b.iteration != iteration], build), key=lambda b: b.iteration))
-            exposed = tuple(dict.fromkeys((*(previous.exposed_refs if previous else ()), *result.exposed_refs)))
-            self._put(PerceptionTurnTrace(
-                trace_id=result.metrics.trace_id, metrics=_aggregate(builds),
-                records=build.records, builds=builds, exposed_refs=exposed,
-                p3_hit_refs=previous.p3_hit_refs if previous else (),
-            ))
-
     def _replace_build(self, trace_id, iteration, **changes):
         turn = self._find(trace_id)
-        if turn is None:
-            return
-        builds = tuple(b.model_copy(update=changes) if b.iteration == iteration else b for b in turn.builds)
-        self._put(turn.model_copy(update={"builds": builds, "metrics": _aggregate(builds)}))
+        if turn is not None:
+            self._put(turn.model_copy(update={"builds": tuple(
+                build.model_copy(update=changes) if build.iteration == iteration else build for build in turn.builds)}))
 
-    def record_request(self, trace_id: str, iteration: int, tools: list[dict], *, messages=None) -> None:
+    def record(self, result: PerceptionResult, *, iteration: int | None = None, records=()):
         with self._lock:
-            changes = {"tools": copy.deepcopy(tools)}
-            if messages is not None:
-                changes["messages"] = copy.deepcopy(messages)
-            self._replace_build(trace_id, iteration, **changes)
+            identity = result.metrics.trace_id
+            previous = self._find(identity)
+            builds = previous.builds if previous else ()
+            iteration = iteration or max((build.iteration for build in builds), default=0) + 1
+            build = PerceptionBuildSummary(iteration=iteration, records=tuple(records), **result.metrics.model_dump())
+            self._put(PerceptionTurnTrace(trace_id=identity, builds=tuple(sorted(
+                (*[item for item in builds if item.iteration != iteration], build), key=lambda item: item.iteration))))
 
-    def record_model_call(self, trace_id: str, iteration: int, call: ModelCallSnapshot) -> None:
+    def _record_calls(self, trace_id, iteration, calls):
+        turn = self._find(trace_id) or PerceptionTurnTrace(trace_id=trace_id)
+        iteration = iteration or max((build.iteration for build in turn.builds), default=1)
+        build = next((build for build in turn.builds if build.iteration == iteration), None)
+        if build is None:
+            build = PerceptionBuildSummary(iteration=iteration)
+            self._put(turn.model_copy(update={"builds": (*turn.builds, build)}))
+        self._replace_build(trace_id, iteration, calls=(*build.calls, *(ModelCallSummary.from_call(call) for call in calls)))
+
+    def record_model_call(self, trace_id, iteration, call: ModelCallSnapshot):
         with self._lock:
-            turn = self._find(trace_id)
-            build = next((b for b in turn.builds if b.iteration == iteration), None) if turn else None
-            if build is not None:
-                self._replace_build(trace_id, iteration, model_calls=(*build.model_calls, call.model_copy(deep=True)))
+            self._record_calls(trace_id, iteration, (call,))
 
     def record_auxiliary(self, trace_id, iteration, calls):
         with self._lock:
-            turn = self._find(trace_id) or PerceptionTurnTrace(trace_id=trace_id)
-            iteration = iteration or max((b.iteration for b in turn.builds), default=1)
-            if not any(b.iteration == iteration for b in turn.builds):
-                self._put(turn.model_copy(update={"builds": (*turn.builds, PerceptionBuildSnapshot(iteration=iteration))}))
-            self._replace_build(trace_id, iteration, auxiliary_calls=tuple(call.model_copy(deep=True) for call in calls))
+            self._record_calls(trace_id, iteration, calls)
 
-    def record_failure(self, trace_id: str, iteration: int, error: str) -> None:
+    def record_failure(self, trace_id, iteration, error, *, duration_ms=None):
         with self._lock:
             turn = self._find(trace_id) or PerceptionTurnTrace(trace_id=trace_id)
-            builds = tuple(b for b in turn.builds if b.iteration != iteration)
-            previous = next((b for b in turn.builds if b.iteration == iteration), None)
-            failed = previous.model_copy(update={"error":error,"messages":None}) if previous else PerceptionBuildSnapshot(iteration=iteration,error=error)
-            builds = tuple(sorted((*builds, failed), key=lambda b: b.iteration))
-            self._put(turn.model_copy(update={"builds": builds, "metrics": _aggregate(builds)}))
+            previous = next((build for build in turn.builds if build.iteration == iteration), None)
+            fields = {name: getattr(previous, name) for name in PerceptionMetrics.model_fields if name != "trace_id"} if previous else {}
+            if duration_ms is not None:
+                fields["build_duration_ms"] = duration_ms
+            failed = PerceptionBuildSummary(iteration=iteration, status="failed", error_text=error,
+                records=previous.records if previous else (),
+                calls=previous.calls if previous else (), **fields)
+            self._put(turn.model_copy(update={"builds": tuple(sorted(
+                (*[build for build in turn.builds if build.iteration != iteration], failed), key=lambda build: build.iteration))}))
 
-    def finish(self, trace_id: str) -> None:
-        """Called only after the database has committed the complete turn."""
+    def record_projection(self, trace_id, iteration, count):
+        self._increment(trace_id, iteration, "admission_projected_count", count)
+
+    def record_readback_miss(self, trace_id, iteration):
+        self._increment(trace_id, iteration, "admission_missed_count", 1)
+
+    def _increment(self, trace_id, iteration, field, count):
+        with self._lock:
+            turn = self._find(trace_id)
+            build = next((build for build in turn.builds if build.iteration == iteration), None) if turn else None
+            if build:
+                self._replace_build(trace_id, iteration, **{field: getattr(build, field) + count})
+
+    def finish(self, trace_id):
         with self._lock:
             turn = self._pending.pop(trace_id, None)
             if turn is not None and trace_id in self._window:
                 self._completed[trace_id] = turn
 
-    def record_memory_read(self, trace_id: str, reference: str) -> tuple[str, ...]:
+    def snapshot(self):
         with self._lock:
-            turn = self._find(trace_id)
-            if turn is None or reference not in turn.exposed_refs:
-                return ()
-            hits = tuple(dict.fromkeys((*turn.p3_hit_refs, reference)))
-            self._put(turn.model_copy(update={"p3_hit_refs": hits}))
-            return (reference,)
-
-    def record_p3_hit(self, trace_id: str, origin_ref: str) -> None:
-        self.record_memory_read(trace_id, origin_ref)
-
-    def snapshot(self) -> PerceptionTraceSnapshot:
-        with self._lock:
-            turns = [self._find(key) for key in self._window]
+            turns = [self._find(identity) for identity in self._window]
             turns = [turn for turn in turns if turn is not None]
-        metrics = [turn.metrics for turn in turns if turn.metrics is not None]
-        exposed = sum(len(turn.exposed_refs) for turn in turns)
-        return PerceptionTraceSnapshot(
-            n=len(turns),
-            budget_usage_p95=_percentile([m.budget_usage for m in metrics], 95),
-            budget_usage_p99=_percentile([m.budget_usage for m in metrics], 99),
-            dropped_count_p95=_percentile([m.dropped_count for m in metrics], 95),
-            dropped_count_p99=_percentile([m.dropped_count for m in metrics], 99),
-            deferred_count_p95=_percentile([m.deferred_count for m in metrics], 95),
-            deferred_count_p99=_percentile([m.deferred_count for m in metrics], 99),
-            p0_dropped_count=sum(m.p0_dropped_count for m in metrics),
-            p1_dropped_count=sum(m.p1_dropped_count for m in metrics),
-            protected_error_missing_count=sum(m.protected_error_missing_count for m in metrics),
-            p3_hit_rate=sum(len(t.p3_hit_refs) for t in turns) / exposed if exposed else 0.0,
-        )
+            metrics = [turn.metrics for turn in turns if turn.metrics is not None]
+            builds = [build for turn in turns for build in turn.builds]
+            projected = sum(metric.admission_projected_count for metric in metrics)
+            missed = sum(metric.admission_missed_count for metric in metrics)
+            return PerceptionTraceSnapshot(n=len(turns), build_failures=sum(build.status == "failed" for build in builds),
+                anchor_failures=sum(build.anchor_status == "raw_fallback" for build in builds),
+                judge_failures=sum(metric.admission_judge_failures for metric in metrics),
+                protected_error_missing_count=sum(metric.protected_error_missing_count for metric in metrics),
+                projected_count=projected, readback_missed_count=missed,
+                readback_miss_rate=missed / projected if projected else None)
 
-    def latest(self) -> PerceptionTurnTrace | None:
+    def latest(self):
         with self._lock:
             turn = self._find(self._window[-1]) if self._window else None
             return turn.model_copy(deep=True) if turn else None
 
-    def get(self, trace_id: str) -> PerceptionTurnTrace | None:
+    def get(self, trace_id):
         with self._lock:
             turn = self._find(trace_id)
             return turn.model_copy(deep=True) if turn else None
-
-
-def _aggregate(builds) -> PerceptionMetrics | None:
-    metrics = [build.metrics for build in builds if build.metrics is not None]
-    if not metrics:
-        return None
-    summed = ("admission_judged_count", "admission_judge_failures", "admission_judge_latency_ms",
-              "admission_rule_count", "admission_trimmed_count", "admission_deferred_count",
-              "admission_saved_tokens", "anchor_builder_attempts")
-    peaks = ("budget_usage", "tokens_used", "dropped_count", "deferred_count", "compressed_count",
-             "p0_dropped_count", "p1_dropped_count", "protected_error_missing_count", "admission_missed_count")
-    return metrics[-1].model_copy(update={
-        **{name: sum(getattr(m, name) for m in metrics) for name in summed},
-        **{name: max(getattr(m, name) for m in metrics) for name in peaks},
-    })
-
-
-def _percentile(values, q):
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    return float(ordered[max(1, math.ceil(q / 100 * len(ordered))) - 1])

@@ -1,28 +1,21 @@
+import json
 from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 
 from agent.core.memory.memory_embedding import (
-    MemoryEmbeddingError, OpenAIEmbedding, cached_embedding, cosine_similarity,
-    embedding_candidates, experience_semantic_hash, validate_vector,
+    MemoryEmbeddingError, OpenAIEmbedding, cached_embedding,
+    validate_vector,
 )
 from agent.types.memory.items import UserMemoryItem, content_sha256
-from agent.types.memory.scope import MemoryScope
+from agent.types.memory.scope import IdentityScope
 
 
-def card(identity="a", *, scope="u", vector=(1.0, 0.0), **changes):
-    text = "Only retry safe read requests."
-    item = UserMemoryItem(
-        item_id=identity, kind="reusable_experience", scope=MemoryScope(user_id=scope),
-        source_type="test", source_ref="source", source_authority="tool_verified",
-        content=text, content_hash=content_sha256(text), applicability="read requests",
-        action="retry once", outcome="succeeded", limitations="never retry writes",
-        outcome_status="success", **changes,
-    )
-    return item.model_copy(update={"metadata": {"embedding": {
-        "model": "embed-test", "content_hash": item.content_hash,
-        "semantic_hash": experience_semantic_hash(item), "vector": list(vector)}}})
+def card(identity="a", *, scope="u", vector=(1.0,0.0), **changes):
+    payload=dict(applicability="read requests",action="retry once",outcome="succeeded",limitations="never retry writes",outcome_status="success")
+    return UserMemoryItem(card_id=identity,kind="reusable_experience",scope_key=IdentityScope(user_id=scope).storage_key,
+        payload=payload,keywords=("retry",),embedding={"model":"embed-test","vector":list(vector)},**changes)
 
 
 def test_embedding_configuration_requires_all_explicit_env_fields():
@@ -73,37 +66,24 @@ def test_embedding_rejects_malformed_provider_batch(data):
             adapter.embed_batch(["one", "two"])
 
 
-def test_embedding_input_budget_rejects_before_http():
-    def forbidden(_):
-        pytest.fail("超预算请求不应发送")
-
-    with httpx.Client(transport=httpx.MockTransport(forbidden)) as client:
-        adapter = OpenAIEmbedding("https://embedding.invalid/v1", "test", "embed-test",
-                                  batch_size=1, input_tokens=3, client=client)
-        with pytest.raises(MemoryEmbeddingError, match="budget"):
-            adapter.embed_batch(["four"])
-        with pytest.raises(MemoryEmbeddingError, match="budget"):
+def test_embedding_preserves_long_inputs_and_still_limits_batch_count():
+    calls = []
+    def handler(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0, 2.0]}], "usage": {"prompt_tokens": 3}})
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        adapter = OpenAIEmbedding("https://embedding.invalid/v1", "test", "embed-test", batch_size=1, client=client)
+        text = "unicode🙂" * 10000
+        assert adapter.embed_batch([text]) == ((1.0, 2.0),)
+        assert calls[0]["input"] == [text]
+        with pytest.raises(MemoryEmbeddingError, match="batch"):
             adapter.embed_batch(["a", "b"])
+        assert len(calls) == 1
+
 
 
 def test_embedding_cache_ignores_statistics_but_checks_guidance_and_model():
     original = card()
-    changed_stats = original.model_copy(update={"revision": 12, "used_count": 2,
-                                                "metadata": {**original.metadata, "stats_model_key": "new"}})
-    assert experience_semantic_hash(original) == experience_semantic_hash(changed_stats)
-    assert cached_embedding(changed_stats, "embed-test") == (1.0, 0.0)
-    assert cached_embedding(original, "other-model") is None
-    changed_boundary = original.model_copy(update={"limitations": "exclude all network writes"})
-    assert cached_embedding(changed_boundary, "embed-test") is None
-
-
-def test_cosine_candidates_are_top_five_valid_same_scope_and_dimension():
-    now = datetime.now(timezone.utc)
-    anchor = card()
-    cards = [card(str(index), vector=(1.0, index / 10)) for index in range(8)]
-    cards += [card("other-user", scope="other"), card("expired", valid_until=now-timedelta(seconds=1)),
-              card("disabled", recall_enabled=False), card("wrong-dim", vector=(1, 0, 0)),
-              card("opposite", vector=(-1, 0))]
-    matches = embedding_candidates(anchor, cards, "embed-test", top_k=20, now=now)
-    assert [entry.card.item_id for entry in matches] == ["0", "1", "2", "3", "4"]
-    assert cosine_similarity([1e308, 0], [1e308, 0]) == pytest.approx(1)
+    changed_stats = original.model_copy(update={"used_count":2})
+    assert cached_embedding(changed_stats,"embed-test")== (1.0,0.0)
+    assert cached_embedding(original,"other-model") is None

@@ -1,9 +1,10 @@
 """Action 的账本、授权上下文、计划和恢复装配。"""
 import json
 from agent.types.action.config import ActionConfig
-from agent.types.action.execution import ToolContext, digest
-from agent.core.tool_handler import ToolHandler
-from agent.core.tool_dispatch import ToolDispatch
+from dataclasses import replace
+from .context import ActionContext
+from agent.types.action.execution import now_ms
+from agent.core.tools.execution import _ExecutionPipeline
 from agent.core.agent_loop_trace import AgentLoopTrace
 from agent.core.event_bus import EventBus
 from agent.core.perception.perception_trace import PerceptionTrace
@@ -19,13 +20,15 @@ from .plan.runner import PlanRunner
 
 
 class ActionRuntime:
-    def __init__(self, database, catalog, *, config=None, event_bus=None, trace=None):
+    def __init__(self, database, catalog, *, config=None, event_bus=None, trace=None, policy_config=None):
         self.config = config or ActionConfig()
         self.catalog = catalog
         self.ledger = SqliteToolLedgerStore(database)
         self.trace = trace or AgentLoopTrace(event_bus if event_bus is not None else EventBus(), PerceptionTrace())
         default = Toolset(tools=catalog.names())
         self.toolsets = {item.name: item for item in self.config.toolsets or (default,)}
+        # 邮件通知轮次使用：不暴露任何工具，模型只能回复文字。
+        self.toolsets.setdefault("notify", Toolset(name="notify", tools=()))
         if self.config.default_toolset not in self.toolsets:
             raise ValueError("默认工具集不存在")
         for toolset in self.toolsets.values():
@@ -39,30 +42,22 @@ class ActionRuntime:
         self.gates = ChainGates(database, self.ledger, self.artifacts)
         self.plan_validator = PlanValidator()
         self.plan_runner = PlanRunner(self)
-        self.dispatch = ToolDispatch(self.trace, catalog=catalog, ledger=self.ledger, config=self.config)
-        self.handler = ToolHandler(self.dispatch, action=self, plan_guard=self.plans.require_step)
+        self._execution = _ExecutionPipeline(self.trace, catalog=catalog, ledger=self.ledger,
+            config=self.config, policy_config=policy_config, plan_guard=self.plans.require_step)
 
-    def create_context(self, turn):
-        memory_scope, assembly_policy = turn.memory_scope, turn.assembly_policy
-        turn_id, session_key, agent_id = turn.turn_id, turn.session_key, turn.agent_id
-        name = getattr(assembly_policy, "toolset", None) or self.config.default_toolset
+    def bind_context(self, invocation, *, policy=None):
+        name = getattr(policy, "toolset", None) or self.config.default_toolset
         if name not in self.toolsets:
             raise ValueError("toolset_not_found")
-        if self.config.agent_toolsets and name not in self.config.agent_toolsets.get(agent_id, ()):
+        if self.config.agent_toolsets and name not in self.config.agent_toolsets.get(invocation.agent_id, ()):
             raise ValueError("agent_toolset_not_allowed")
         toolset = self.toolsets[name].model_copy(deep=True)
-        actor = getattr(memory_scope, "user_id", None) or turn.author_id
-        scope = getattr(memory_scope, "storage_key", None) or digest({"channel": turn.channel, "actor": actor,
-                                                                      "session": turn.session_id if not actor else None})
-        context = ToolContext(agent_id=agent_id, actor_id=actor or "", scope_key=scope,
-            session_id=turn.session_id, session_key=session_key, turn_id=turn_id,
-            source_message_id=turn.source_message_id, toolset=toolset, memory_scope=memory_scope,
-            memory_identity=memory_scope.identity_payload() if memory_scope else {},
+        context = ActionContext(invocation=invocation, toolset=toolset,
             contract_hashes={name: self.catalog.contract_hash(name) for name in toolset.tools},
             contracts={name: self.catalog.contract(name) for name in toolset.tools},
-            plan_id=getattr(assembly_policy, "plan_id", None), step_id=getattr(assembly_policy, "step_id", None),
-            segment_id=getattr(assembly_policy, "segment_id", None),
-            step_lease_token=getattr(assembly_policy, "step_lease_token", None))
+            plan_id=getattr(policy, "plan_id", None), step_id=getattr(policy, "step_id", None),
+            segment_id=getattr(policy, "segment_id", None),
+            step_lease_token=getattr(policy, "step_lease_token", None))
         if context.plan_id:
             with self.ledger.db.read() as conn:
                 self.plans.require_step(conn, context)
@@ -73,14 +68,14 @@ class ActionRuntime:
             context = context.model_copy(update={"target_ref": step.target_ref, "target_version": step.target_version,
                 "max_iterations": step.max_iterations, "contracts": {name: plan.contracts[name] for name in toolset.tools},
                 "contract_hashes": {name: plan.contract_hashes[name] for name in toolset.tools},
-                "source_message_id": plan.source_message_id or context.source_message_id,
+                "invocation": replace(context.invocation, source_message_id=plan.source_message_id or context.source_message_id),
                 "plan_source_verified": bool(plan.source_message_id)})
         self.ledger.freeze_contracts(context, context.contracts)
         return context
 
 
     def stop(self):
-        self.dispatch.stop()
+        self._execution.stop()
 
     def recover(self, *, scope_key=None):
         return self.recovery.recover(scope_key=scope_key)
@@ -92,10 +87,9 @@ class ActionRuntime:
         self.plan_validator.validate(plan)
         if plan.source_message_id:
             with self.ledger.db.read() as conn:
-                row = conn.execute("SELECT m.message_json FROM messages m JOIN sessions s ON s.session_id=m.session_id "
+                row = conn.execute("SELECT m.source_type FROM messages m JOIN sessions s ON s.session_id=m.session_id "
                     "WHERE m.message_id=? AND m.role='user' AND s.scope_key=?", (plan.source_message_id, plan.scope_key)).fetchone()
-            metadata = json.loads(row[0]).get("metadata", {}) if row else {}
-            if not row or metadata.get("source_type") in {"system_injected", "memory_recalled"}:
+            if not row or row[0] == "system_injected":
                 raise ValueError("plan_source_not_authorized")
         if plan.status != "pending" or plan.revision != 1:
             raise ValueError("new_plan_cannot_supply_runtime_state")
@@ -145,3 +139,42 @@ class ActionRuntime:
             raise ValueError("没有等待审批的执行参数")
         self.ledger.approve(scope_key=item.scope_key, tool_name=item.tool_name, binding_hash=binding,
                             actor_id=actor_id, expires_at=expires_at)
+
+    def plan_iteration_limit(self, policy):
+        if policy is None or not policy.plan_id:
+            return None
+        plan = self.plans.get(policy.plan_id)
+        step = next((item for item in plan.steps if item.step_id == policy.step_id), None) if plan else None
+        if not step or step.status != "doing" or step.lease_token != policy.step_lease_token:
+            raise ValueError("step_lease_lost")
+        return step.max_iterations
+
+    def renew_step(self, plan_id, step_id, token):
+        with self.ledger.db.write() as conn:
+            plan = self.plans.get(plan_id, conn=conn)
+            step = next((item for item in plan.steps if item.step_id == step_id), None) if plan else None
+            if not step or step.status != "doing" or step.lease_token != token or not step.lease_expires_at or step.lease_expires_at <= now_ms():
+                raise ValueError("step_lease_lost")
+            self.plans.change_step(plan_id, step_id, {"lease_expires_at": now_ms() + self.config.plan_lease_ms}, token=token, conn=conn)
+
+    @property
+    def renewal_interval(self):
+        return min(30.0, self.config.plan_lease_ms / 3000)
+
+    def evidence(self, *, scope_key, plan_id=None, step_id=None):
+        return self.ledger.list(scope_key=scope_key, plan_id=plan_id, step_id=step_id)
+
+    def compensate(self, entry_id, invocation, arguments, *, policy=None):
+        return self.recovery.compensate(entry_id, self.bind_context(invocation, policy=policy), arguments)
+
+    def get_plan(self, plan_id):
+        return self.plans.get(plan_id)
+
+    def before_commit(self, conn, session, turn):
+        self.commit_hook.before_commit(conn, session, turn)
+
+    def record_mutation(self, conn, call, item):
+        self.commit_hook.record_mutation(conn, call, item)
+
+    def finish_turn(self, conn, session, turn):
+        self.commit_hook.finish_turn(conn, session, turn)

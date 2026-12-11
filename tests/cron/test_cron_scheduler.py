@@ -3,15 +3,18 @@ import time
 
 from agent.core.channel.baseChannel import BaseChannel
 from agent.core.cron.jobs import CronJob, JobStore
-from agent.core.cron.mail import Mail
-from agent.core.cron.scheduler import CRON_PROMPT, CronScheduler
-from agent.core.gateway.gateway import SILENT_REPLY, Gateway
+from agent.core.cron.scheduler import CronScheduler
+from agent.types.prompt import PromptConfig
+CRON_PROMPT = PromptConfig().cron_prompt
+from agent.core.mail.netease import Mail
+from agent.types.prompt import PromptConfig
+SILENT_REPLY = PromptConfig().silent_reply
 from agent.core.gateway.session_key import build_session_key
 from agent.core.memory.memory_scope import build_memory_scope
 from agent.types.channel import SessionSource
 from agent.types.conversation import ContentPart
 from agent.types.model import ModelResponse
-from tests.loop_fakes import make_loop
+from tests.agent_fakes import make_agent, make_gateway
 
 ALICE = SessionSource(channel="feishu", chat_id="oc_alice", chat_type="dm", user_id="ou_alice",
                       reply_to_message_id="om_old")
@@ -28,12 +31,14 @@ class _Gateway:
 
 
 class _Mailbox:
+    """模拟注入的 fetch_mail：记录被查询的用户目录，每批邮件只返回一次。"""
+
     def __init__(self, mails):
         self.mails = mails
-        self.state_paths = []
+        self.directories = []
 
-    def fetch_new(self, state_path):
-        self.state_paths.append(state_path)
+    def __call__(self, directory):
+        self.directories.append(directory)
         mails, self.mails = self.mails, []
         return mails
 
@@ -51,7 +56,8 @@ def test_prompt_job_submits_fresh_session_for_same_user(tmp_path):
     scheduler.tick(NOW + 600)
 
     first, second = gateway.events
-    assert first.text == "提醒我喝水" and first.channel_prompt == CRON_PROMPT
+    assert first.text == "提醒我喝水" and first.ephemeral_prompt == CRON_PROMPT
+    assert first.metadata.get("toolset") is None
     assert first.source.channel == "feishu" and first.source.chat_id == "oc_alice"
     assert first.source.reply_to_message_id is None
     assert first.source.thread_id.startswith(f"cron-{job.job_id}-")
@@ -78,19 +84,20 @@ def test_mail_job_submits_one_event_per_mail(tmp_path):
         Mail(uid=8, subject="广告", sender="ad@x.com", date="d", body="促销"),
     ])
 
-    CronScheduler(gateway, store, mailbox=mailbox).tick(NOW)
+    CronScheduler(gateway, store, fetch_mail=mailbox).tick(NOW)
 
     assert [event.source.thread_id.split("-")[1] for event in gateway.events] == ["7", "8"]
     assert "周报" in gateway.events[0].text and gateway.events[0].content == [image]
-    assert SILENT_REPLY in gateway.events[0].channel_prompt
-    assert "只提醒导师的邮件" in gateway.events[0].channel_prompt
-    assert mailbox.state_paths == [tmp_path / SCOPE.storage_key / "mail_state.json"]
+    assert gateway.events[0].metadata.get("toolset") == "notify"
+    assert SILENT_REPLY in gateway.events[0].ephemeral_prompt
+    assert "只提醒导师的邮件" in gateway.events[0].ephemeral_prompt
+    assert mailbox.directories == [tmp_path / SCOPE.storage_key]
 
 
-def test_mail_job_without_mailbox_is_skipped(tmp_path):
+def test_mail_job_without_bound_mailbox_is_skipped(tmp_path):
     store, gateway = JobStore(tmp_path), _Gateway()
     _add(store, kind="mail", every_minutes=5)
-    CronScheduler(gateway, store, mailbox=None).tick(NOW)
+    CronScheduler(gateway, store, fetch_mail=lambda directory: None).tick(NOW)
     assert gateway.events == []
     assert store.list(SCOPE)[0].next_run == NOW + 300
 
@@ -134,7 +141,7 @@ def _wait(predicate, timeout=5.0):
 
 
 def test_end_to_end_reminder_and_silent_mail(tmp_path, session_store):
-    gateway = Gateway(loop=make_loop(model=_Model(["该喝水了", SILENT_REPLY])), store=session_store, workers=1)
+    gateway = make_gateway(agent=make_agent(model=_Model(["该喝水了", SILENT_REPLY]), store=session_store), workers=1)
     channel = _FeishuChannel()
     gateway.register_channel(channel)
     gateway.start()
@@ -143,7 +150,7 @@ def test_end_to_end_reminder_and_silent_mail(tmp_path, session_store):
         _add(store, text="提醒我喝水", at=NOW)
         _add(store, kind="mail", every_minutes=5)
         mailbox = _Mailbox([Mail(uid=1, subject="广告", sender="ad@x.com", date="d", body="促销")])
-        CronScheduler(gateway, store, mailbox=mailbox).tick(NOW)
+        CronScheduler(gateway, store, fetch_mail=mailbox).tick(NOW)
 
         assert _wait(lambda: len(session_store.list_sessions()) >= 2)
         assert _wait(lambda: len(channel.delivered) >= 1)

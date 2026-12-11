@@ -1,5 +1,6 @@
 """用只读取可见输入的确定性模型验证生产 Anchor 压缩链路。"""
 from __future__ import annotations
+from tests.perception_fakes import build_context
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -14,10 +15,11 @@ from agent.core.perception.errors import AnchorBuildError
 from agent.core.perception.perception_anchor import ModelAnchorBuilder
 from agent.core.perception.perception_engine import PerceptionBuilder
 from agent.core.perception.perception_trace import PerceptionTrace
-from agent.types.context import ANCHOR_SECTIONS, ContextBudget
+from agent.types.context import ANCHOR_SECTIONS
 from agent.types.model import ModelResponse
-from agent.types.perception.result import PerceptionConfig
-from tests.core.test_perception_compress import _history, _PerMessage
+from agent.types.perception.anchor import AnchorConfig
+from agent.types.perception.engine import PerceptionConfig
+from tests.core.test_perception_compress import _history
 
 
 SLOTS = tuple(slot for slot, _ in ANCHOR_SECTIONS)
@@ -132,7 +134,7 @@ class _Model:
 
 
 def _builder(model):
-    return ModelAnchorBuilder(model, provider_max_output_tokens=4096)
+    return ModelAnchorBuilder(model)
 
 
 def test_short_history_uses_one_call_and_restores_message_aliases_without_mutating_payload():
@@ -155,7 +157,7 @@ def test_short_history_uses_one_call_and_restores_message_aliases_without_mutati
 ])
 def test_oldest_segment_is_capped_at_eight_turns_while_recent_segments_get_smaller(count, expected):
     turns = _turns(count, padding=1000)
-    segments = anchor_module._split_anchor_turns(turns)
+    segments = anchor_module._split_anchor_turns(turns, AnchorConfig())
     assert max(map(len, segments)) <= 8
     assert [len(segment) for segment in segments] == expected
 
@@ -163,7 +165,7 @@ def test_oldest_segment_is_capped_at_eight_turns_while_recent_segments_get_small
 def test_segment_boundaries_from_three_to_one_hundred_are_complete_nonempty_and_nonincreasing():
     for count in range(3, 101):
         turns = _turns(count, padding=6000)
-        segments = anchor_module._split_anchor_turns(turns)
+        segments = anchor_module._split_anchor_turns(turns, AnchorConfig())
         widths = [len(segment) for segment in segments]
         assert all(1 <= width <= 8 for width in widths), (count, widths)
         assert widths == sorted(widths, reverse=True), (count, widths)
@@ -181,7 +183,7 @@ def test_geometric_segments_cover_every_complete_turn_once_and_keep_protocol_gro
          "is_error": False, "seq_id": 31},
     ])
     before = deepcopy(turns)
-    segments = anchor_module._split_anchor_turns(turns)
+    segments = anchor_module._split_anchor_turns(turns, AnchorConfig())
     assert [len(segment) for segment in segments] == [8, 8, 7, 4, 2, 1]
     assert [turn for segment in segments for turn in segment] == turns
     protocol_turns = [turn for segment in segments for turn in segment if turn["turn_index"] == 15]
@@ -197,9 +199,9 @@ def test_segmentation_threshold_counts_utf8_content_and_tool_call_json(kind):
     else:
         turns[0]["messages"][1]["tool_calls"] = [{"id": "call", "function": {
             "name": "write_file", "arguments": json.dumps({"body": "x" * 17_000})}}]
-    assert len(anchor_module._split_anchor_turns(turns)) > 1
-    assert len(anchor_module._split_anchor_turns(_turns(3))) == 1
-    assert len(anchor_module._split_anchor_turns(_turns(2, padding=20_000))) == 1
+    assert len(anchor_module._split_anchor_turns(turns, AnchorConfig())) > 1
+    assert len(anchor_module._split_anchor_turns(_turns(3), AnchorConfig())) == 1
+    assert len(anchor_module._split_anchor_turns(_turns(2, padding=20_000), AnchorConfig())) == 1
 
 
 def test_long_history_extracts_then_merges_by_slot_and_restores_all_sources_in_order():
@@ -211,7 +213,7 @@ def test_long_history_extracts_then_merges_by_slot_and_restores_all_sources_in_o
     extracts = [call for call in model.calls if call["phase"] == "extract"]
     assert sorted(len([source for source in _sources(call["text"]) if source[1] == "user"])
                   for call in extracts) == [1, 2, 4, 7, 8, 8]
-    assert len(model.calls) == len(anchor_module._split_anchor_turns(turns)) + 1
+    assert len(model.calls) == len(anchor_module._split_anchor_turns(turns, AnchorConfig())) + 1
     assert model.calls[-1]["phase"] == "merge"
     assert [fact["text"] for fact in result["intent"]] == [f"session-turn-{i:03d}" for i in range(30)]
     assert [fact["source_message_ids"] for fact in result["intent"]] == [
@@ -264,7 +266,7 @@ def test_long_merge_unions_existing_and_extracted_provenance_within_each_slot():
     result = _builder(_Model(handler))(_payload(turns, existing=existing))
     assert result["intent"][0]["source_message_ids"] == [f"session-user-{i}" for i in range(30)]
     assert result["changes"][0]["source_message_ids"] == ["old-change", *(
-        f"session-user-{part[0]['turn_index']}" for part in anchor_module._split_anchor_turns(turns))]
+        f"session-user-{part[0]['turn_index']}" for part in anchor_module._split_anchor_turns(turns, AnchorConfig()))]
     assert result["excluded"][0]["source_message_ids"] == ["old-exclusion"]
     assert result["decisions"] == result["next_steps"] == []
 
@@ -296,7 +298,7 @@ def test_a_map_cannot_cite_a_valid_message_alias_owned_by_another_segment():
 
 def test_parallel_maps_are_bounded_to_three_and_merge_uses_history_order_not_completion_order():
     turns = _turns(30, padding=600)
-    segments = anchor_module._split_anchor_turns(turns)
+    segments = anchor_module._split_anchor_turns(turns, AnchorConfig())
     later_start = segments[1][0]["turn_index"]
     barrier = Barrier(3, timeout=5)
     later_completed = Event()
@@ -358,7 +360,7 @@ def test_failed_parallel_maps_still_capture_every_actual_model_call():
     with pytest.raises(AnchorBuildError):
         builder(_payload(turns))
     calls = builder.take_calls()
-    assert len(calls) == len(model.calls) == len(anchor_module._split_anchor_turns(turns))
+    assert len(calls) == len(model.calls) == len(anchor_module._split_anchor_turns(turns, AnchorConfig()))
     assert any(call.error == "map unavailable" and call.input_token_count is None for call in calls)
     assert any(call.error is None and call.input_token_count == 17 for call in calls)
     assert all(call["phase"] == "extract" for call in model.calls)
@@ -416,19 +418,18 @@ def test_outer_retry_keeps_every_map_and_merge_snapshot_but_reports_two_builder_
                         for index in range(30)])
     trace = PerceptionTrace()
     model = _Model(handler)
-    result = PerceptionBuilder(
+    result, result_anchor, result_verdicts, result_records, result_verdicts_updated = build_context(PerceptionBuilder(
         trace=trace, anchor_builder=_builder(model),
-        config=PerceptionConfig(compression_trigger_tokens=8),
-    ).build(session, budget=ContextBudget(model_context_tokens=110, reserved_output_tokens=10),
-            token_estimator=_PerMessage(), trace_id="pipeline-retry", iteration=1)
+        config=PerceptionConfig(anchor_config=AnchorConfig(compression_trigger_tokens=8)),
+    ), session, trace_id="pipeline-retry", iteration=1)
     calls = trace.get("pipeline-retry").builds[0].auxiliary_calls
-    assert result.anchor_updated and result.metrics.anchor_builder_attempts == 2
+    assert (result.metrics.anchor_status in {"created", "extended"}) and result.metrics.anchor_builder_attempts == 2
     assert merge_attempts == 2
-    expected_maps = len(anchor_module._split_anchor_turns(_turns(result.anchor.covered_turn_count, padding=700)))
+    expected_maps = len(anchor_module._split_anchor_turns(_turns(result_anchor.covered_turn_count, padding=700), AnchorConfig()))
     expected_calls = 2 * (expected_maps + 1)
     assert len(calls) == len(model.calls) == expected_calls
     assert [call.attempt for call in calls] == list(range(1, expected_calls + 1))
-    assert sum(call.error == "merge unavailable" for call in calls) == 1
+    assert sum(call.error_text == "merge unavailable" for call in calls) == 1
     assert sum(call.input_token_count == 17 and call.output_token_count == 7 for call in calls) == expected_calls - 1
     assert all(call.purpose == "anchor" for call in calls)
 
@@ -472,12 +473,12 @@ def test_call_capture_and_alias_resolution_are_isolated_between_parallel_session
     assert builder.take_calls() == ()
 
 
-def test_map_calls_use_provider_capacity_instead_of_dividing_the_final_semantic_budget():
+def test_map_calls_keep_the_semantic_limit_for_extract_and_merge():
     model = _Model()
     turns = _turns(30, padding=600)
     _builder(model)(_payload(turns, max_tokens=1024))
     extracts = [call for call in model.calls if call["phase"] == "extract"]
-    assert len(extracts) == len(anchor_module._split_anchor_turns(turns))
-    assert all(call["options"]["max_tokens"] == 4096 for call in extracts)
-    assert all(re.search(r"(?m)^max_tokens: 4096$", call["text"]) for call in extracts)
+    assert len(extracts) == len(anchor_module._split_anchor_turns(turns, AnchorConfig()))
+    assert all(call["options"]["max_tokens"] == 1024 for call in extracts)
+    assert all(re.search(r"(?m)^max_tokens: 1024$", call["text"]) for call in extracts)
     assert model.calls[-1]["options"]["max_tokens"] == 1024

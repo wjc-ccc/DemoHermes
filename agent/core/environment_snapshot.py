@@ -37,6 +37,7 @@ class EnvironmentSnapshotter:
         cwd: str | None = None,
         model_name: str | None = None,
         system_prompt_path: Path | None = None,
+        system_prompt_text: str | None = None,
         tool_schemas: list[dict] | None = None,
         skill_versions: dict[str, str] | None = None,
         git: dict[str, Any] | None = None,
@@ -46,6 +47,8 @@ class EnvironmentSnapshotter:
             prompt_hash = _sha256_text(
                 Path(system_prompt_path).read_text(encoding="utf-8")
             )
+        if system_prompt_text is not None:
+            prompt_hash = _sha256_text(system_prompt_text)
         runtime = {
             "model_name": model_name,
             "prompt_hash": prompt_hash,

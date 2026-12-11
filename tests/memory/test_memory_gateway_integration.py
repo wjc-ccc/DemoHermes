@@ -3,7 +3,7 @@ from dataclasses import replace
 from agent.core.storage.sqlite.runtime_storage import RuntimeStorage
 from agent.core.storage.sqlite.database import connect
 from agent.core.channel.channel_cli import CliChannel
-from tests.loop_fakes import make_loop
+from tests.agent_fakes import make_agent, make_gateway, SnapshotMemory
 from agent.core.event_bus import EventBus
 from agent.core.memory.memory_context_loader import MemoryContextLoader
 from agent.core.memory.memory_scope import build_memory_scope, ensure_scope_dir
@@ -40,14 +40,11 @@ def _event(text: str) -> InboundEvent:
 
 
 def _make_gateway(script, *, store, memory_context, on_session_end=None):
-    loop = make_loop(model=_MockModel(script), event_bus=EventBus())
-    gateway = Gateway(
-        loop=loop,
-        store=store,
-        memory_context=memory_context,
-        workers=1,
-        on_session_end=on_session_end,
-    )
+    loop = make_agent(model=_MockModel(script), event_bus=EventBus())
+    memory = SnapshotMemory(memory_context)
+    if on_session_end is not None:
+        memory.on_session_end = on_session_end
+    gateway = make_gateway(agent=loop, store=store, memory=memory, workers=1)
     gateway.register_channel(CliChannel())
     gateway.start()
     return gateway, loop
@@ -134,7 +131,7 @@ def test_sqlite_failure_returns_reply_with_persistence_error(tmp_path):
     runtime = RuntimeStorage.open(tmp_path / "agent.db")
     gateway, _ = _make_gateway(
         [ModelResponse(text="模型回复")],
-        store=_FailingCommitStore(runtime.db, executions=runtime.executions, jobs=runtime.jobs),
+        store=_FailingCommitStore(runtime.db, executions=runtime.executions, memory_jobs=runtime.memory_jobs),
         memory_context=MemoryContextLoader(tmp_path / "memory"),
     )
     try:
@@ -179,7 +176,7 @@ def test_failed_model_reply_is_recorded_with_its_session_turn(tmp_path):
         store=RuntimeStorage.open(db).sessions,
         memory_context=MemoryContextLoader(tmp_path / "memory"),
     )
-    gateway.loop.config = replace(gateway.loop.config, model_retries=0)
+    gateway.agent.config = replace(gateway.agent.config, model_retries=0)
     event = _event("hi")
     event.source.reply_to_message_id = "platform-message-1"
     try:
@@ -192,10 +189,10 @@ def test_failed_model_reply_is_recorded_with_its_session_turn(tmp_path):
     session = runtime.sessions.find(key)
     assert session is not None
     assert [message.role for message in session.messages] == ["user", "assistant"]
-    assert session.messages[0].metadata["source_message_id"] == "platform-message-1"
+    assert session.messages[0].source_type == "user_authored"
     assert session.messages[1].content_text == reply.text
     assert session.messages[1].status == "failed"
-    assert session.messages[1].metadata["origin"] == "gateway_error"
+    assert session.messages[1].source_type == "gateway_generated"
     turn = runtime.executions.get_turn(reply.metadata["turn_id"])
     assert turn is not None
     assert turn["status"] == "failed"
@@ -288,7 +285,7 @@ def test_inflight_failure_keeps_original_turn_and_messages(tmp_path):
     session = runtime.sessions.find(key)
     assert session is not None
     assert [message.role for message in session.messages] == ["user", "assistant"]
-    assert session.messages[0].trajectory_id == reply.metadata["turn_id"]
+    assert session.messages[0].turn_id == reply.metadata["turn_id"]
     turn = runtime.executions.get_turn(reply.metadata["turn_id"])
     assert turn is not None
     assert turn["status"] == "failed"
@@ -299,14 +296,41 @@ def test_inflight_failure_keeps_original_turn_and_messages(tmp_path):
 
 def test_inflight_failure_preserves_partial_facts_without_model_history(tmp_path):
     class _PartialLoop:
-        def run_turn(self, session, user_message, **kwargs):
-            user_message.trajectory_id = "partial-turn"
-            session.add_message(user_message)
-            session.add_message(Message(role="assistant", content_text="partial result"))
+        agent_id = "main"
+
+        def __init__(self, store):
+            self.store = store
+
+        def run_turn(self, session_key, event, *, policy=None):
+            from agent.core.building_messages import build_assistant_message, build_user_message
+            from agent.types.conversation import TurnResult
+            from agent.types.memory.source import TurnRecord
+            scope = build_memory_scope(event.source)
+            session = self.store.get_or_create(session_key, scope=scope, channel=event.source.channel,
+                                                author_id=event.source.user_id or "")
+            user = build_user_message(event)
+            user.turn_id = "partial-turn"
+            session.add_message(user)
+            partial = build_assistant_message("partial result")
+            partial.turn_id = "partial-turn"
+            partial.status = "failed"
+            partial.source_type = "failed_turn_partial"
+            session.add_message(partial)
             session.tool_calls.append(ToolCall(
-                trajectory_id="partial-turn", tool_name="example", status="success",
+                turn_id="partial-turn", session_id=session.session_id, tool_name="example", status="success",
             ))
-            raise RuntimeError("injected tool failure")
+            error = build_assistant_message("处理失败，请稍后重试。")
+            error.turn_id = "partial-turn"
+            error.status = "failed"
+            error.source_type = "gateway_generated"
+            session.add_message(error)
+            self.store.commit_turn(session, TurnRecord(
+                turn_id="partial-turn", session_id=session.session_id, status="failed",
+                user_message_id=user.message_id, started_at=1, finished_at=2,
+                error_text="injected tool failure",
+            ), scope=scope)
+            return TurnResult(final_text=error.content_text, session_id=session.session_id,
+                              turn_id="partial-turn", completed=False, error="injected tool failure")
 
     db = tmp_path / "agent.db"
     gateway, _ = _make_gateway(
@@ -314,7 +338,7 @@ def test_inflight_failure_preserves_partial_facts_without_model_history(tmp_path
         store=RuntimeStorage.open(db).sessions,
         memory_context=MemoryContextLoader(tmp_path / "memory"),
     )
-    gateway.loop = _PartialLoop()
+    gateway.agent = _PartialLoop(gateway.agent.store)
     event = _event("hi")
     try:
         reply = gateway.ask(event, timeout=10)

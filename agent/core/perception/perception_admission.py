@@ -1,4 +1,4 @@
-"""条目级上下文准入：历史工具结果按规则、相关度和判官概率分为 keep / trim / defer。
+"""条目级上下文准入：历史工具结果按相关度和判官概率分为 keep / trim / defer。
 
 只处理 P2 中尚未被 Anchor 覆盖的、足够长的、非报错的工具结果；用户消息、
 assistant 消息、P0/P1 一律不碰。trim/defer 只改发给模型的投影，原文仍在
@@ -8,10 +8,11 @@ Session 与 tool_calls 表中，可用 memory_read(tool:<id>) 读回；读回即
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Mapping, Sequence
+from typing import Mapping, Sequence
 
 from agent.types.context import AdmissionVerdict
 from agent.types.perception.judge import ContextJudge, ContextJudgeRequest
@@ -20,24 +21,7 @@ from agent.types.perception.admission import AdmissionAction, AdmissionBand, Adm
 from agent.core.perception.context_item import ContextItem, HistoryTurn
 
 _SEVERITY: dict[str, int] = {"keep": 0, "trim": 1, "defer": 2}
-_PATH_KEYS = ("path", "file_path", "filePath", "file", "filename")
-_READ_MARKERS = ("read", "view", "cat", "open")
-_WRITE_MARKERS = ("write", "edit", "patch", "replace", "create", "delete", "move", "rename")
-_LISTING_MARKERS = ("search", "find", "grep", "glob", "list", "ls")
-_LOG_MARKERS = ("bash", "shell", "exec", "run", "command", "terminal", "test")
-_DATA_MARKERS = ("memory_", "fetch", "http", "web", "browse", "query")
-_COMMON_TERMS = frozenset({
-    "src", "lib", "test", "tests", "index", "main", "packages", "node_modules",
-    "dist", "build", "true", "false", "null", "none", "grep", "find", "cat",
-    "head", "tail", "echo", "bash", "read", "edit", "write", "with", "from",
-    "this", "that", "the", "and", "json", "path", "file", "query",
-})
 _TERM_SPLIT = re.compile(r"[^\w.\-]+", re.UNICODE)
-_MAX_TERMS = 16
-_LIVE_TEXT_CHARS = 4000
-_GOAL_USER_TURNS = 3
-_GOAL_CHARS = 200
-_CALL_CHARS = 160
 
 
 @dataclass(frozen=True)
@@ -49,7 +33,6 @@ class _Call:
     name: str
     arguments: dict
     signature: str
-    succeeded: bool = False
 
 
 @dataclass(frozen=True)
@@ -80,8 +63,6 @@ class AdmissionPlan:
     rule_count: int = 0
     trimmed: int = 0
     deferred: int = 0
-    saved_tokens: int = 0
-    missed: int = 0
 
 
 def admit(
@@ -93,11 +74,9 @@ def admit(
     policy: AdmissionConfig,
     judge: ContextJudge | None,
     stored: Mapping[str, AdmissionVerdict],
-    estimate: Callable[[dict], int],
 ) -> AdmissionPlan:
     """对未被 Anchor 覆盖的 P2 工具结果给出定案，并在 active 下产出投影。"""
     plan = AdmissionPlan(verdicts=dict(stored))
-    plan.missed = sum(verdict.missed for verdict in stored.values())
     if policy.mode == "off":
         return plan
 
@@ -106,8 +85,9 @@ def admit(
         key=lambda item: item.seq,
     )
     calls = _calls_of(history)
-    user_seqs = [item.seq for item in history if item.message.get("role") == "user"]
-    live_texts = [(item.seq, _searchable_text(item)) for item in history]
+    user_seqs = [item.seq for item in history
+                 if item.message.get("role") == "user" and item.kind != "memory_experience"]
+    live_texts = [(item.seq, _searchable_text(item, policy=policy)) for item in history]
     goal = _goal_of(history)
     band = _band_for(usage, policy.bands)
 
@@ -120,6 +100,16 @@ def admit(
         )) is not None
     ]
     plan.candidates = len(candidates)
+    if judge is None:
+        # 本次完全跳过准入和已有定案投影；原文继续进入上下文。
+        return plan
+
+    # 旧版规则和先验定案都重新送判；读回钉住的保留。
+    stored = {key: verdict for key, verdict in stored.items()
+              if verdict.source == "judge" or verdict.missed}
+    discarded_unjudged = len(stored) != len(plan.verdicts)
+    plan.verdicts = dict(stored)
+    plan.updated = discarded_unjudged
 
     decided: dict[str, AdmissionVerdict] = {}
     pending: list[_Candidate] = []
@@ -134,20 +124,16 @@ def admit(
             continue
         if band is None:
             continue
-        stale = _stale_reason(candidate, calls)
-        if stale is not None:
-            decided[message_id] = _verdict(
-                candidate, score=0.0, source="rule", reason=stale, band=band
-            )
-            plan.rule_count += 1
-            plan.updated = True
-            continue
         pending.append(candidate)
 
     if pending and band is not None:
         for verdict in _judge_pending(pending, goal, policy, judge, band, plan):
             decided[verdict.message_id] = verdict
             plan.updated = True
+        if plan.judge_failures:
+            # 本次判官不可用：缓存也不产生投影，避免故障时继续压缩。
+            plan.updated = discarded_unjudged
+            return plan
 
     for candidate in candidates:
         message_id = candidate.item.message_id or ""
@@ -159,14 +145,12 @@ def admit(
         if verdict.missed:
             plan.notes[candidate.item.name] = ("keep", f"读回误判后钉住：{verdict.reason}")
             continue
-        projected = _project(candidate, verdict, policy, estimate)
+        projected = _project(candidate, verdict, policy)
         if projected is None:
             plan.notes[candidate.item.name] = ("keep", verdict.reason)
             continue
         plan.notes[candidate.item.name] = (action, verdict.reason)
-        plan.saved_tokens += max(
-            0, candidate.item.token_estimate - projected.token_estimate
-        )
+
         if action == "trim":
             plan.trimmed += 1
         else:
@@ -201,22 +185,22 @@ def _judge_pending(
     pending: Sequence[_Candidate],
     goal: str,
     policy: AdmissionConfig,
-    judge: ContextJudge | None,
+    judge: ContextJudge,
     band: AdmissionBand,
     plan: AdmissionPlan,
 ) -> list[AdmissionVerdict]:
-    """送判最长的若干条；判官缺席或失败时按工具类别先验兜底。"""
-    if judge is None:
-        return [_prior_verdict(candidate, band, None, "", policy) for candidate in pending]
-
+    """送判完整结果；失败或未回答的条目保留原文，不落先验定案。"""
     ordered = sorted(pending, key=lambda candidate: -len(candidate.content))
     selected = ordered[: policy.max_judged]
+    if not selected:
+        return []
     requests = [
         ContextJudgeRequest(
             item_id=candidate.item.message_id or candidate.item.name,
             goal=goal,
-            call=_describe_call(candidate),
-            result_head=candidate.content[: policy.judge_head_chars],
+            call=(f"{candidate.call.name} {candidate.call.signature}"
+                  if candidate.call is not None else "tool"),
+            result_text=candidate.content,
             result_chars=len(candidate.content),
             age_turns=candidate.age_turns,
             calls_since=candidate.calls_since,
@@ -226,20 +210,14 @@ def _judge_pending(
     started = time.perf_counter()
     try:
         results = judge.judge(requests)
-    except ContextJudgeError as exc:
+    except ContextJudgeError:
         plan.judge_failures += 1
         plan.judge_latency_ms = int((time.perf_counter() - started) * 1000)
-        return [
-            _prior_verdict(candidate, band, None, f"判官不可用 {exc.code}", policy)
-            for candidate in selected
-        ]
-    except Exception as exc:  # 判官故障绝不阻断主链
+        return []
+    except Exception:  # 判官故障绝不阻断主链
         plan.judge_failures += 1
         plan.judge_latency_ms = int((time.perf_counter() - started) * 1000)
-        return [
-            _prior_verdict(candidate, band, None, f"判官异常 {type(exc).__name__}", policy)
-            for candidate in selected
-        ]
+        return []
     plan.judge_latency_ms = int((time.perf_counter() - started) * 1000)
     plan.judged = len(selected)
 
@@ -247,10 +225,8 @@ def _judge_pending(
     verdicts: list[AdmissionVerdict] = []
     for candidate, request in zip(selected, requests):
         result = by_id.get(request.item_id)
-        if result is None or result.still_needed is None:
-            verdicts.append(_prior_verdict(
-                candidate, band, result.kind if result else None, "判官未给出需要度", policy
-            ))
+        if (result is None or result.still_needed is None
+                or not math.isfinite(result.still_needed) or not 0 <= result.still_needed <= 1):
             continue
         score = (
             policy.judge_weight * result.still_needed
@@ -269,30 +245,6 @@ def _judge_pending(
             still_needed=result.still_needed,
         ))
     return verdicts
-
-
-def _prior_verdict(
-    candidate: _Candidate,
-    band: AdmissionBand,
-    kind: str | None,
-    note: str,
-    policy: AdmissionConfig,
-) -> AdmissionVerdict:
-    """kind 先验与相关度的确定性兜底分。"""
-    resolved = kind or _fallback_kind(candidate)
-    score = (
-        policy.prior_weight * policy.prior(resolved)
-        + (1 - policy.prior_weight) * candidate.relevance
-    )
-    reason = f"先验 {resolved} 相关度={candidate.relevance:.2f}"
-    return _verdict(
-        candidate,
-        score=score,
-        source="prior",
-        reason=f"{reason}；{note}" if note else reason,
-        band=band,
-        kind=resolved,
-    )
 
 
 def _verdict(
@@ -379,40 +331,16 @@ def _candidate_of(
         content=content,
         age_turns=age,
         calls_since=sum(other.seq > item.seq for other in calls),
-        relevance=_relevance(call, later_text),
+        relevance=_relevance(call, later_text, policy=policy),
     )
-
-
-def _stale_reason(candidate: _Candidate, calls: Sequence[_Call]) -> str | None:
-    """规则先行：之后同一调用重跑、同一文件重读或被修改，旧结果描述的世界已不存在。"""
-    call = candidate.call
-    if call is None:
-        return None
-    later = [other for other in calls if other.seq > candidate.item.seq and other.succeeded]
-    if any(
-        other.name == call.name and other.signature == call.signature
-        for other in later
-    ):
-        return "同一调用之后再次执行"
-    path = _path_of(call.arguments)
-    if path and _is_read(call.name):
-        for other in later:
-            if _path_of(other.arguments) != path:
-                continue
-            if _is_read(other.name):
-                return "同一文件之后被再次读取"
-            if _is_write(other.name):
-                return "同一文件之后被修改"
-    return None
 
 
 def _project(
     candidate: _Candidate,
     verdict: AdmissionVerdict,
     policy: AdmissionConfig,
-    estimate: Callable[[dict], int],
 ) -> ContextItem | None:
-    """渲染 trim/defer 后的工具消息；不省 token 时返回 None。"""
+    """渲染 trim/defer 后的工具消息；正文没有缩短时返回 None。"""
     if verdict.action == "keep":
         return None
     content = candidate.content
@@ -429,16 +357,15 @@ def _project(
         )
     else:
         text = (
-            f"[上下文准入] {_describe_call(candidate)} 的 {len(content)} 字输出已移出上下文"
+            f"[上下文准入] {_describe_call(candidate, policy=policy)} 的 {len(content)} 字输出已移出上下文"
             f"（{verdict.reason}）。{hint}"
         )
     message = {**candidate.item.message, "content": text}
     projected = candidate.item.model_copy(update={
         "message": message,
         "raw_message": candidate.item.message,
-        "token_estimate": max(0, int(estimate(message))),
     })
-    if projected.token_estimate >= candidate.item.token_estimate:
+    if len(text) >= len(content):
         return None
     return projected
 
@@ -455,7 +382,6 @@ def _recover_hint(tool_call_id: str, readback: bool) -> str:
 def _calls_of(history: Sequence[ContextItem]) -> list[_Call]:
     """从 assistant 的 tool_calls 中按顺序提取全部调用。"""
     calls: list[_Call] = []
-    observations = [item for item in history if item.message.get("role") == "tool"]
     for item in history:
         for raw in item.message.get("tool_calls") or ():
             if not isinstance(raw, Mapping):
@@ -463,11 +389,6 @@ def _calls_of(history: Sequence[ContextItem]) -> list[_Call]:
             function = raw.get("function") or {}
             arguments_raw = str(function.get("arguments") or "{}")
             arguments = _parse_arguments(arguments_raw)
-            end = next((other.seq for other in history if other.seq > item.seq
-                        and (other.message.get("tool_calls") or other.message.get("role") == "user")), float("inf"))
-            observation = next((other for other in observations
-                                if item.seq < other.seq < end
-                                and other.message.get("tool_call_id") == raw.get("id")), None)
             calls.append(_Call(
                 seq=item.seq,
                 tool_call_id=str(raw.get("id") or ""),
@@ -476,9 +397,6 @@ def _calls_of(history: Sequence[ContextItem]) -> list[_Call]:
                 signature=json.dumps(arguments, ensure_ascii=False, sort_keys=True)
                 if arguments
                 else arguments_raw.strip(),
-                succeeded=bool(observation and (
-                    observation.tool_effect_state == "succeeded"
-                    or (observation.tool_status == "success" and not observation.is_error))),
             ))
     return calls
 
@@ -492,90 +410,59 @@ def _parse_arguments(raw: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _searchable_text(item: ContextItem) -> str:
+def _searchable_text(item: ContextItem, *, policy: AdmissionConfig | None = None) -> str:
     """消息正文与调用参数，用于后续对话的词面相关度。"""
-    parts = [str(item.message.get("content") or "")[:_LIVE_TEXT_CHARS]]
+    policy = policy or AdmissionConfig()
+    parts = [str(item.message.get("content") or "")[:policy.live_text_chars]]
     for raw in item.message.get("tool_calls") or ():
         if isinstance(raw, Mapping):
             function = raw.get("function") or {}
-            parts.append(str(function.get("arguments") or "")[:_LIVE_TEXT_CHARS])
+            parts.append(str(function.get("arguments") or "")[:policy.live_text_chars])
     return "\n".join(parts).lower()
 
 
-def _terms_of(call: _Call) -> list[str]:
+def _terms_of(call: _Call, *, policy: AdmissionConfig | None = None) -> list[str]:
     """文件名、标识符、检索词：后续对话回指这次调用时会用的词。"""
+    policy = policy or AdmissionConfig()
     terms: dict[str, None] = {}
     for value in call.arguments.values():
         if not isinstance(value, str):
             continue
-        for word in _TERM_SPLIT.split(value[:400]):
+        for word in _TERM_SPLIT.split(value[:policy.term_source_chars]):
             term = word.strip(".-").lower()
-            if len(term) >= 3 and term not in _COMMON_TERMS and not term.isdigit():
+            if len(term) >= policy.min_term_chars and term not in policy.common_terms and not term.isdigit():
                 terms.setdefault(term)
-    return list(terms)[:_MAX_TERMS]
+    return list(terms)[:policy.max_terms]
 
 
-def _relevance(call: _Call | None, later_text: str) -> float:
+def _relevance(call: _Call | None, later_text: str, *, policy: AdmissionConfig | None = None) -> float:
     """该调用的词项有多大比例仍出现在之后的对话里；无词项时取中性 0.5。"""
+    policy = policy or AdmissionConfig()
     if call is None:
-        return 0.5
-    terms = _terms_of(call)
+        return policy.neutral_relevance
+    terms = _terms_of(call, policy=policy)
     if not terms:
-        return 0.5
+        return policy.neutral_relevance
     return sum(term in later_text for term in terms) / len(terms)
 
 
 def _goal_of(history: Sequence[ContextItem]) -> str:
-    """最近几条用户消息拼成判官的目标描述。"""
+    """完整用户消息拼成目标描述，不截断轮数和正文。"""
     users = [
-        " ".join(str(item.message.get("content") or "").split())[:_GOAL_CHARS]
+        str(item.message.get("content") or "")
         for item in history
-        if item.message.get("role") == "user"
+        if item.message.get("role") == "user" and item.kind != "memory_experience"
     ]
-    return " / ".join(text for text in users[-_GOAL_USER_TURNS:] if text)
+    return "\n\n".join(text for text in users if text)
 
 
-def _describe_call(candidate: _Candidate) -> str:
+def _describe_call(candidate: _Candidate, *, policy: AdmissionConfig | None = None) -> str:
     """单行调用描述，长参数截断。"""
+    policy = policy or AdmissionConfig()
     call = candidate.call
     if call is None:
         return "tool"
     flat = " ".join(call.signature.split())
-    if len(flat) > _CALL_CHARS:
-        flat = flat[:_CALL_CHARS] + "…"
+    if len(flat) > policy.call_chars:
+        flat = flat[:policy.call_chars] + "…"
     return f"{call.name} {flat}".strip()
-
-### 关键词判定兜底
-def _fallback_kind(candidate: _Candidate) -> str:
-    """没有判官答案时按工具名推断输出类别。"""
-    name = (candidate.call.name if candidate.call else "").lower()
-    if _is_read(name):
-        return "content"
-    if any(marker in name for marker in _LISTING_MARKERS):
-        return "listing"
-    if any(marker in name for marker in _LOG_MARKERS):
-        return "log"
-    if any(marker in name for marker in _DATA_MARKERS):
-        return "data"
-    return "other"
-
-
-def _path_of(arguments: Mapping[str, object]) -> str | None:
-    """取文件类参数，统一去掉 ./ 前缀。"""
-    for key in _PATH_KEYS:
-        value = arguments.get(key)
-        if isinstance(value, str) and value:
-            return value.removeprefix("./")
-    return None
-
-
-def _is_read(name: str) -> bool:
-    """读文件类工具。"""
-    lowered = name.lower()
-    return any(marker in lowered for marker in _READ_MARKERS) and not _is_write(lowered)
-
-
-def _is_write(name: str) -> bool:
-    """改文件类工具。"""
-    lowered = name.lower()
-    return any(marker in lowered for marker in _WRITE_MARKERS)

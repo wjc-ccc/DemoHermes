@@ -38,12 +38,17 @@ class _BusQueue(Generic[T]):
 
     def put_sentinel(self) -> None:
         """结束信号，消费线程收到 None 后退出。"""
-        self._q.put(None)
+        # Shutdown must not wait for a consumer that has already stopped.
+        # The control marker is exempt from the configured work-queue capacity.
+        with self._q.mutex:
+            self._q.queue.append(None)
+            self._q.unfinished_tasks += 1
+            self._q.not_empty.notify()
 
     def qsize(self) -> int:
         return self._q.qsize()
 
-
+## gateway和channel 传递信息 这时候已经转为唯一字段进行传递
 class MessageBus:
     """一对入站/出站队列，Gateway 与 Channel 之间的唯一传送带。"""
 
@@ -74,7 +79,15 @@ class MessageBus:
     def outbound_size(self) -> int:
         return self._outbound.qsize()
 
+    def close_inbound(self) -> None:
+        """停止新入站。已在队列中的事件仍会被取走，结束信号排在它们后面。"""
+        self._inbound.put_sentinel()
+
+    def close_outbound(self) -> None:
+        """排空已发布的回复后让出站线程退出。"""
+        self._outbound.put_sentinel()
+
     def close(self) -> None:
         """双侧发结束信号，消费线程收到 None 后自行退出。"""
-        self._inbound.put_sentinel()
-        self._outbound.put_sentinel()
+        self.close_inbound()
+        self.close_outbound()

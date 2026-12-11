@@ -48,7 +48,6 @@ logger = logging.getLogger(__name__)
 ILINK_BASE_URL = "https://ilinkai.weixin.qq.com"
 EP_GET_UPDATES = "ilink/bot/getupdates"
 EP_SEND_MESSAGE = "ilink/bot/sendmessage"
-MEDIA_DOMAINS = ("weixin.qq.com", "weixin.com", "qq.com", "qpic.cn", "qlogo.cn")
 
 ITEM_TEXT = 1
 ITEM_IMAGE = 2
@@ -60,10 +59,7 @@ CHANNEL_VERSION = "2.2.0"
 ILINK_APP_CLIENT_VERSION = (2 << 16) | (2 << 8) | 0
 ILINK_APP_HEADERS = {"iLink-App-Id": "bot", "iLink-App-ClientVersion": str(ILINK_APP_CLIENT_VERSION)}
 
-POLL_TIMEOUT = 40.0          # 长轮询 35s + 5s 余量
-MAX_TEXT_CHUNK = 2000        # iLink 单条文本上限
 SESSION_EXPIRED_ERRCODE = -14
-SESSION_EXPIRED_SLEEP = 600.0  # 会话过期：睡 10 分钟（对齐 Hermes）
 
 
 class WechatChannel(BaseChannel):
@@ -74,10 +70,6 @@ class WechatChannel(BaseChannel):
     deps = ("httpx", "cryptography")
     install_hint = "pip install httpx cryptography"
     _http_timeout = None  # 长轮询要 40s，超时逐请求指定
-    prompts = {
-        "dm": "当前通道：微信私聊。回答简洁口语化，不要用 Markdown 格式。",
-        "group": "当前通道：微信群聊。回答简洁口语化，不要用 Markdown 格式。",
-    }
 
     def __init__(self, config: dict | None = None, *, state_path: Path | None = None) -> None:
         super().__init__(config)
@@ -112,7 +104,7 @@ class WechatChannel(BaseChannel):
             "Authorization": f"Bearer {self.token}",
         }
 
-    def _post(self, endpoint: str, payload: dict, timeout: float = 15.0) -> dict:
+    def _post(self, endpoint: str, payload: dict, timeout: float | None = None) -> dict:
         body = json.dumps(
             {**payload, "base_info": {"channel_version": CHANNEL_VERSION}},
             ensure_ascii=False,
@@ -121,7 +113,7 @@ class WechatChannel(BaseChannel):
             f"{self.base_url}/{endpoint}",
             content=body.encode("utf-8"),
             headers=self._headers(body),
-            timeout=timeout,
+            timeout=self.policy.wechat.request_timeout if timeout is None else timeout,
         )
         resp.raise_for_status()
         return resp.json()
@@ -137,12 +129,12 @@ class WechatChannel(BaseChannel):
                 self.status["connected"] = resp.get("ret", 0) == 0 and not expired
                 failures = 0
                 if expired:
-                    logger.error("wechat 会话过期（errcode=-14），%.0fs 后重试", SESSION_EXPIRED_SLEEP)
-                    self._stop_event.wait(SESSION_EXPIRED_SLEEP)
+                    logger.error("wechat 会话过期（errcode=-14），%.0fs 后重试", self.policy.wechat.session_expired_sleep)
+                    self._stop_event.wait(self.policy.wechat.session_expired_sleep)
             except Exception:
                 self.status["connected"] = False
                 failures += 1
-                delay = 2.0 if failures < 3 else 30.0  # 连续失败退避（对齐 Hermes）
+                delay = self.policy.wechat.retry_delay if failures < self.policy.wechat.failure_threshold else self.policy.wechat.repeated_failure_delay  # 连续失败退避（对齐 Hermes）
                 logger.warning("wechat 轮询失败（第 %d 次），%.0fs 后重试", failures, delay, exc_info=True)
                 self._stop_event.wait(delay)
         self.status["start"] = False
@@ -158,7 +150,7 @@ class WechatChannel(BaseChannel):
 
         try:
             resp = self._post(
-                EP_GET_UPDATES, {"get_updates_buf": self._sync_buf}, timeout=POLL_TIMEOUT
+                EP_GET_UPDATES, {"get_updates_buf": self._sync_buf}, timeout=self.policy.wechat.poll_timeout
             )
         except httpx.ReadTimeout:
             return {"ret": 0, "msgs": [], "get_updates_buf": self._sync_buf}
@@ -239,7 +231,7 @@ class WechatChannel(BaseChannel):
                 user_id=str(raw.get("user_id", "")),
                 reply_to_message_id=raw.get("message_id") or None,
             ),
-            channel_prompt=self.prompts[raw["chat_type"]],
+            ephemeral_prompt=self.prompts[raw["chat_type"]],
         )
 
     def _load_attachment(self, item: dict, index: int) -> ContentPart:
@@ -254,7 +246,7 @@ class WechatChannel(BaseChannel):
             url = full_url
         else:
             raise ValueError("缺少微信附件地址")
-        data = download_media(url, client=self._http_client(), allowed_domains=MEDIA_DOMAINS)
+        data = download_media(url, client=self._http_client(), allowed_domains=self.policy.wechat.media_domains, config=self.policy.media)
         key_value = str(detail.get("aeskey") or media.get("aes_key") or "")
         if key_value:
             try:
@@ -273,7 +265,7 @@ class WechatChannel(BaseChannel):
                 raise ValueError("微信附件解密校验失败")
             data = data[:-padding]
         return save_media_bytes(
-            data,
+            data, config=self.policy.media,
             channel=self.name,
             file_name=str(detail.get("file_name") or ""),
             fallback_name=f"image-{index}" if is_image else f"attachment-{index}",
@@ -313,8 +305,8 @@ class WechatChannel(BaseChannel):
         """sendmessage：带回 context_token，超长按 2000 字分片。"""
         chat_id = reply.source.chat_id
         context_token = self._context_tokens.get(chat_id, "")
-        for i in range(0, max(len(reply.text), 1), MAX_TEXT_CHUNK):
-            chunk = reply.text[i : i + MAX_TEXT_CHUNK]
+        for i in range(0, max(len(reply.text), 1), self.policy.wechat.text_chunk_chars):
+            chunk = reply.text[i : i + self.policy.wechat.text_chunk_chars]
             msg: dict[str, Any] = {
                 "from_user_id": "",
                 "to_user_id": chat_id,

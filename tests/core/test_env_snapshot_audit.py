@@ -19,17 +19,16 @@ def test_env_snapshot_captures_runtime_hashes(tmp_path: Path):
     prompt = tmp_path / "systemPrompt.md"
     prompt.write_text("hello agent", encoding="utf-8")
     store_path = tmp_path / "env.db"
-    from agent.types.memory.scope import MemoryScope
+    from agent.types.memory.scope import IdentityScope
     from agent.types.conversation import Message
     from agent.types.memory.source import TurnRecord
     runtime = RuntimeStorage.open(store_path, id_factory=lambda: "s1")
-    scope = MemoryScope(user_id="u")
+    scope = IdentityScope(user_id="u")
     session = runtime.sessions.get_or_create("route",scope=scope)
     message = session.add_message(Message(role="user",content_text="hello"))
     runtime.sessions.commit_turn(session,TurnRecord(
-        turn_id="t1",session_id="s1",scope=scope,user_message_id=message.message_id,
-        assistant_message_ids=(),tool_call_ids=(),started_at=1,finished_at=2,
-        completed=True,interrupted=False,error=None),scope=scope)
+        turn_id="t1",session_id="s1",user_message_id=message.message_id,
+        started_at=1,finished_at=2,status="completed"),scope=scope)
     snapper = EnvironmentSnapshotter(runtime.executions)
     snap = snapper.capture(
         session_id="s1",

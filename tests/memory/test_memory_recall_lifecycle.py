@@ -6,8 +6,9 @@ from types import SimpleNamespace
 
 from agent.core.memory.memory_context_loader import MemoryContextLoader
 from agent.core.storage.sqlite.markdown_documents import MarkdownDocuments
-from agent.types.memory.scope import MemoryScope
+from agent.types.memory.scope import IdentityScope
 from agent.core.memory.memory_extractor import MemoryExtractor
+from agent.types.memory.review_scheduler import MemoryScheduleConfig
 from agent.core.memory.memory_batch_reviewer import MemoryBatchReviewer
 from agent.core.memory.memory_review_worker import MemoryReviewWorker
 from agent.core.storage.sqlite.memory_retrieval import MemoryRetriever
@@ -23,48 +24,43 @@ class _ExperienceModel:
         source_id = sources[0]["user_message_id"]
         return SimpleNamespace(text=memory_output([{
             "kind": "reusable_experience",
-            "title": "Windows 项目测试", "summary": "该项目中使用虚拟环境运行 pytest",
-            "content": "一次观察：在 Windows 项目运行 pytest 时，使用项目虚拟环境后测试成功。",
             "keywords": ["pytest", "Windows", "Pydantic"],
             "applicability": "在该 Windows 项目运行 pytest 时",
             "action": "先激活项目虚拟环境再运行 pytest",
             "outcome": "该次测试成功",
             "outcome_status": "success",
             "limitations": "只在这个项目观察到一次，其他项目需核对依赖",
-            "confidence": 0.8, "source_message_ids": [source_id],
-            "evidence_quotes": {source_id: sources[0]["user_text"]},
-            "reason_code": "observed_test_environment",
+            "source_turn_refs": [sources[0]["turn_id"]],
         }], ensure_ascii=False))
 
 
 def test_completed_turn_extraction_is_recalled_in_new_session(tmp_path):
-    storage = RuntimeStorage.open(tmp_path / "agent.db", extractor_version=MemoryExtractor.version)
-    scope = MemoryScope(tenant_id="cli", user_id="u1")
+    storage = RuntimeStorage.open(tmp_path / "agent.db",
+                                  memory_schedule_config=MemoryScheduleConfig(batch_turns=1))
+    scope = IdentityScope(tenant_id="cli", user_id="u1")
     session = storage.sessions.get_or_create("first", scope=scope)
     user = session.add_message(Message(
-        message_id="source-user", role="user",
+        message_id="source-user", role="user", turn_id="first-turn",
         content_text="在 Windows 项目用虚拟环境运行 pytest，Pydantic 测试通过了。",
     ))
     assistant = session.add_message(Message(
-        message_id="source-assistant", role="assistant", content_text="收到。"
+        message_id="source-assistant", role="assistant", content_text="收到。", turn_id="first-turn",
     ))
     turn = TurnRecord(
-        turn_id="first-turn", session_id=session.session_id, scope=scope,
-        user_message_id=user.message_id, assistant_message_ids=(assistant.message_id,),
-        tool_call_ids=(), started_at=1.0, finished_at=1.1,
-        completed=True, interrupted=False, error=None,
+        turn_id="first-turn", session_id=session.session_id,
+        user_message_id=user.message_id, started_at=1, finished_at=2,
+        status="completed",
     )
     storage.sessions.commit_turn(session, turn, scope=scope)
 
     extractor = MemoryExtractor(_ExperienceModel(), storage.memory)
     reviewer = MemoryBatchReviewer(extractor)
     worker = MemoryReviewWorker(
-        storage.sessions, reviewer, storage.review_committer,
-        extractor_version=extractor.version,
+        storage, reviewer, storage.review_committer,
     )
     assert worker.process_pending() == 1
     cards = storage.memory.search(scope, "", statuses=("active",))
-    assert len(cards) == 1 and cards[0].evidence[0].source_id == user.message_id
+    assert len(cards) == 1 and cards[0].source_refs[0].source_id == user.message_id
 
     new_session = storage.sessions.get_or_create("second", scope=scope)
     retriever = MemoryRetriever(storage.db)
@@ -74,13 +70,14 @@ def test_completed_turn_extraction_is_recalled_in_new_session(tmp_path):
     )
     snapshot = loader.freeze(scope, session_id=new_session.session_id,
                              query="Windows 项目的 pytest 怎么运行？")
-    assert snapshot.experience_prompt and "项目虚拟环境" in snapshot.experience_prompt
-    assert f"card:{cards[0].item_id}" in snapshot.experience_prompt
+    experience = snapshot.render_experience()
+    assert experience and "项目虚拟环境" in experience
+    assert f"card:{cards[0].card_id}" in experience
     new_session.add_message(Message(role="user", content_text="Windows 项目 pytest 怎么运行？"))
-    built = PerceptionBuilder().build(new_session, memory_snapshot=snapshot)
-    experience_record = next(record for record in built.records
-                             if record.item_name == "memory_experience")
-    assert cards[0].item_id in experience_record.content_preview
-    assert "命中经验关键词" in experience_record.content_preview
+    new_session.add_message(Message(role="user", source_type="system_injected", content_text=experience))
+    built = PerceptionBuilder().build(new_session, snapshots=(snapshot,))
+    assert new_session.messages[-1].message_id in built.included_experience_ids
+    assert cards[0].card_id in built.messages[-1]["content"]
+    assert "BM25" in built.messages[-1]["content"]
     assert loader.freeze(scope, session_id=new_session.session_id,
-                         query="今晚吃什么？").experience_prompt is None
+                         query="今晚吃什么？").render_experience() is None

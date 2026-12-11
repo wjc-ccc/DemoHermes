@@ -13,9 +13,11 @@ import logging
 from typing import Any
 
 from openai import OpenAI
+from agent.types.model import ModelConfig
 
 from agent.core.model.baseStructure import BaseModel
 from agent.core.model.call_options import structured_call_options
+from agent.core.model.request_context import record_provider_request
 from agent.types.model import ModelResponse, ToolCallRequest
 from ..provider import DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, MODEL
 
@@ -25,9 +27,10 @@ logger = logging.getLogger(__name__)
 class DeepSeekModel(BaseModel):
     name = "deepseek"
 
-    def __init__(self, model_name: str | None = None):
+    def __init__(self, model_name: str | None = None, *, config: ModelConfig | None = None):
         super().__init__()
-        self.client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL)
+        self.config = config or ModelConfig()
+        self.client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL, timeout=self.config.openai_timeout_seconds, max_retries=self.config.openai_max_retries)
         self.model_name = model_name or MODEL
 
     def chat(self, messages: list[dict], tools: list[dict] | None = None, **kwargs: Any) -> ModelResponse:
@@ -42,6 +45,7 @@ class DeepSeekModel(BaseModel):
             params["extra_body"] = extra
         params.update(kwargs)
 
+        record_provider_request(params, format='openai_chat_completions')
         response = self.client.chat.completions.create(**params)
         choice = response.choices[0]
         message = choice.message

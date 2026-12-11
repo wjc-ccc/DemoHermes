@@ -51,7 +51,7 @@ def test_feishu_resource_becomes_content_part(message_type, resource, filename, 
     assert part.mime_type == mime
     assert part.size_bytes == len(b"platform bytes")
     assert open(part.path, "rb").read() == b"platform bytes"
-    assert part.path in [p.path for p in build_user_message(event).content]
+    assert part.path in [p.path for p in build_user_message(event).attachments]
 
 
 @pytest.mark.parametrize(
@@ -155,7 +155,7 @@ def test_media_store_rejects_traversal_and_oversize():
     part = media.save_media_bytes(b"a", channel="qq", file_name="../../secret.txt", mime_type="text/plain")
     assert part.file_name == "secret.txt"
     with pytest.raises(ValueError, match="20 MiB"):
-        media.save_media_bytes(b"x" * (media.MAX_MEDIA_BYTES + 1), channel="qq", file_name="big", mime_type="application/octet-stream")
+        media.save_media_bytes(b"x" * (media.MediaConfig().max_bytes + 1), channel="qq", file_name="big", mime_type="application/octet-stream")
 
 
 def test_qq_media_callback_is_queued_and_duplicate_dropped(monkeypatch):

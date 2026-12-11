@@ -105,7 +105,7 @@ def autostart_channels(
         channel = None
         registered = False
         try:
-            channel = channel_cls({**section, **credentials})
+            channel = channel_cls({**section, **credentials, "policy": getattr(gateway, "channel_config", None)})
             gateway.register_channel(channel)
             registered = True
             channel.start()

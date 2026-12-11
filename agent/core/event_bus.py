@@ -12,18 +12,20 @@ import threading
 
 
 from agent.types.events import LoopEvent
+from agent.types.observability import ObservabilityConfig
 
 ### 简单的管道 然后设定一个queue list 订阅的时候就加入一个queue 发布的时候然后通过lock锁住对应的queue list 然后通过put_nowait 放入对应的queue
 class EventBus:
     """进程内发布/订阅总线。订阅满时丢事件（观测允许丢，主链路不允许堵）。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, config: ObservabilityConfig | None = None) -> None:
+        self.config = config or ObservabilityConfig()
         self._subscribers: list[queue.Queue] = []
         self._lock = threading.Lock()
 
     ## 订阅event
-    def subscribe(self, maxsize: int = 500) -> queue.Queue:
-        q: queue.Queue = queue.Queue(maxsize=maxsize)
+    def subscribe(self, maxsize: int | None = None) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=self.config.event_queue_size if maxsize is None else maxsize)
         with self._lock:
             self._subscribers.append(q)
         return q

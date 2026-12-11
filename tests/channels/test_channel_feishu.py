@@ -54,7 +54,7 @@ def test_parse_dm_text(channel):
     assert event.source.chat_type == "dm"
     assert event.source.user_id == "ou_user1"
     assert event.source.reply_to_message_id == "om_1"  # 回程车票
-    assert "飞书" in (event.channel_prompt or "")
+    assert "飞书" in (event.ephemeral_prompt or "")
 
 
 def test_parse_group_is_group_type(channel):

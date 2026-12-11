@@ -9,3 +9,5 @@ httpx>=0.27
 websockets>=12
 cryptography>=42
 qrcode[pil]>=8
+
+jieba==0.42.1

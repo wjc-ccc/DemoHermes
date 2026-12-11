@@ -1,31 +1,27 @@
 """
 Types - 核心数据结构
 
-定义 Agent 各模块共用的数据类型：
-    - Message      : 单条对话消息（message_id,session_id,role, content, tool_calls）
-    - ToolCall     : 一次工具调用的执行记录
-    - Anchor       : 与 Session 绑定的历史压缩状态和覆盖账本
-    - AdmissionVerdict : 历史工具结果的上下文准入定案（keep / trim / defer）
-    - Session : 会话（id, messages, tool_calls, created_at）
-    - InboundEvent : 入站事件（text, source, content, channel_prompt, metadata）
-    - OutboundReply : 出站回复（text, source, metadata）
-    - TurnResult : 一轮对话结果（final_text, session_id, completed, interrupted, error）
+Session、Message、MessageAttachment、ToolCall 的字段与 sessions、messages、
+message_attachments、tool_calls 的列同名同单位（时间是 UTC 毫秒）。
+标 exclude=True 的字段只在一轮内使用，不落库。
 
-sessions 会话容器 「这次聊天」的元信息与生命周期
-    -- messages 对话事实  发给 LLM / 展示给用户的消息流
-    -- tool_calls 工具事实 一次工具调用的请求、执行、结果
-
+    - ContentPart  : 渠道入站的多模态部件，只在构造用户消息时转换一次
+    - TurnResult   : Loop → Gateway 的一轮结果
 """
 from __future__ import annotations
+import json
 import time
 import uuid
 from typing import Any, Dict, Literal
-from pydantic import AliasChoices, BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from agent.types.context import Anchor, AdmissionVerdict
 from agent.types.action.execution import ActionExecutionEvidence
-from agent.types.action.trace import ActionTrace
 from agent.types.memory.mutation import MemoryMutationItem
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
 
 
 #**** Message ****
@@ -45,121 +41,146 @@ class ContentPart(BaseModel):  ## 包含字段较为全面  7.13 ✅️
     data:Dict[str,Any]|None = Field(default=None,description="content data")
 
 
-class Message(BaseModel):  ## 包含字段较为全面  7.13 ✅️
-    """
-    Message
-    ├── BasicInfo
-    ├── TimeInfo
-    ├── ToolCallInfo
-    └── MemoryInfo
-    """
-    ## message basic info
-    message_id:str = Field(default_factory=lambda: str(uuid.uuid4()))
-    session_id:str = Field(default_factory=str,description="session id")
-    trajectory_id:str|None = Field(default=None) # which trajectory
+class MessageAttachment(BaseModel):
+    """message_attachments 的一行；正文只在 Message.content_text。"""
+    message_id: str = ""
+    ordinal: int = 0
+    type: Literal["image", "audio", "video", "file"] = "file"
+    path: str | None = None
+    file_name: str | None = None
+    mime_type: str | None = None
+    size_bytes: int | None = None
 
-    ## message info
-    role:Literal["user","assistant","system","tool"] = Field(default="user",description="message from whom")
-    author_id:str = Field(default_factory=str,description="message author id")
-    seq_id:int = Field(default_factory=int,description="message index in session")
-    status:Literal["completed","failed"] = Field(default="completed",description="whether message completed or not")
 
-    ## message content
-    content:list[ContentPart] = Field(default_factory=list,description="message content")
-    content_text:str = Field(default_factory=str,description="only text info")
+SourceType = Literal["user_authored", "assistant_authored", "tool_observed", "system_injected",
+                     "gateway_generated", "failed_turn_partial"]
 
-    ## time info
-    created_at:float = Field(default_factory=time.time,description="message created time")
 
-    ## tool call info
-    tool_call_ids:list = Field(default_factory=list,description="message tool call id")
+class Message(BaseModel):
+    """messages 的一行，附件从 message_attachments 装回。"""
+    message_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    session_id: str = ""
+    turn_id: str | None = None
+    seq_id: int = 0
+    role: Literal["user", "assistant", "system", "tool"] = "user"
+    author_id: str = ""
+    status: Literal["completed", "failed"] = "completed"
+    source_type: SourceType = "user_authored"
+    content_text: str = ""
+    created_at: int = Field(default_factory=now_ms)
+    iteration: int | None = None
+    finish_reason: str | None = None
+    # 只给 role=tool：本条回注的工具事实。
+    tool_call_id: str | None = None
+    attachments: list[MessageAttachment] = Field(default_factory=list)
+    # 本轮已进入实际请求的经验卡；提交时写入记忆决策，不落在消息上。
+    memory_exposures: list[dict] = Field(default_factory=list, exclude=True)
 
-    metadata:dict = Field(default_factory=dict,description="message metadata")
+    @model_validator(mode="before")
+    @classmethod
+    def _source_from_role(cls, value):
+        if isinstance(value, dict) and value.get("source_type") is None:
+            value = {**value, "source_type": _ROLE_SOURCE.get(value.get("role", "user"), "system_injected")}
+        return value
+
+
+_ROLE_SOURCE = {"user": "user_authored", "assistant": "assistant_authored", "tool": "tool_observed"}
 
 
 #**** Tool ****
-class ToolCall(BaseModel): ## 包含字段较为全面  7.13 ✅️
-    ## toolcall basic info
-    tool_call_id:str = Field(default_factory=lambda: str(uuid.uuid4()),description="tool call id")
-    session_id:str = Field(default_factory=str)
-    trajectory_id:str = Field(default_factory=str)
-
-    ## toolcall info
-    tool_name:str = Field(default_factory=str,description="tool name")
-    arguments:dict = Field(default_factory=dict,description="tool arguments")
-    arguments_raw:str = Field(default_factory=str) ## 调试用的参数 后续删除
-    status:Literal["pending","running","success","error","timeout","cancelled"] = Field(default="pending")
-
-    ## time info
-    created_at:float = Field(default_factory=time.time,description="toolcall created time")
-    finished_at:float = Field(default_factory=time.time,description="toolcall finished time")
-    duration_ms:int = Field(default=0, ge=0, validation_alias=AliasChoices("duration_ms", "durations_ms"))
-
-    ## toolcall result
-    result_data:dict|None = Field(default=None, validation_alias=AliasChoices("result_data", "tool_call_result"))
-    result_text:str|None = Field(default=None)  # 文本结果（回注 LLM 用）
-    error:str|None = Field(default=None)
-    metadata:dict = Field(default_factory=dict,description="tool call metadata")
+class ToolCall(BaseModel):
+    """tool_calls 的一行。"""
+    tool_call_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    session_id: str = ""
+    turn_id: str | None = None
+    tool_name: str = ""
+    status: Literal["pending", "running", "success", "error", "timeout", "cancelled"] = "pending"
+    created_at: int = Field(default_factory=now_ms)
     provider_tool_call_id: str | None = None
-    pending_mutation: MemoryMutationItem | None = None
-    action_evidence: ActionExecutionEvidence | None = None
-    action_trace: ActionTrace | None = None
     readback_reference: str | None = None
-
-    def observation_payload(self) -> dict:
-        """传输层投影：保持现有 HTTP/Debug 的工具事实字段。"""
-        value = self.model_dump(mode="json", exclude={
-            "provider_tool_call_id", "pending_mutation", "action_evidence", "action_trace", "readback_reference",
-        })
-        if self.provider_tool_call_id is not None:
-            value["metadata"]["provider_tool_call_id"] = self.provider_tool_call_id
-        if self.action_evidence is not None:
-            value["metadata"]["action"] = self.action_evidence.model_dump(mode="json")
-        if self.action_trace is not None:
-            value["metadata"]["action_trace"] = self.action_trace.model_dump(mode="json")
-        if self.pending_mutation is not None:
-            value["result_data"] = {
-                **(value["result_data"] or {}),
-                "memory_mutation": self.pending_mutation.command_payload(),
-            }
-        return value
+    error_text: str | None = None
+    effect_state: str | None = None
+    finished_at: int = Field(default_factory=now_ms)
+    duration_ms: int = Field(default=0, ge=0)
+    arguments_json: dict = Field(default_factory=dict)
+    result_json: dict | None = None
+    pending_mutation: MemoryMutationItem | None = Field(default=None, exclude=True)
+    action_evidence: ActionExecutionEvidence | None = Field(default=None, exclude=True)
 
     @property
     def ok(self) -> bool:
-        """是否执行成功（由 status 推导，不单独存储）。"""
         return self.status == "success"
+
+    @property
+    def protocol_id(self) -> str:
+        """回注模型时用的调用 id。"""
+        return self.provider_tool_call_id or self.tool_call_id
+
+    @property
+    def text(self) -> str:
+        """回注模型的结果文本，取自 result_json.text。"""
+        data = self.result_json if isinstance(self.result_json, dict) else {}
+        value = data.get("text")
+        return value if isinstance(value, str) else ""
+
+    def protocol_arguments(self) -> str:
+        """回注模型的参数文本，使用规范 JSON。"""
+        arguments = self.arguments_json if isinstance(self.arguments_json, dict) else {}
+        return json.dumps(arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 #**** Session ****
-class Session(BaseModel): ## 包含字段较为全面  7.13 ✅️  提供add message接口 7.14✅️
-    """
-    Session
-    ├── SessionInfo
-    ├── TimeInfo
-    └── ToolCallInfo
-    """
-    ## session basic info
-    session_id:str = Field(default_factory=lambda: str(uuid.uuid4()))
-    author_id:str = Field(default_factory=str)
-    status:Literal["active","paused","completed"] = Field(default="active") ## 会话状态
-    channel:str = Field(default_factory=str,description="channel type")
+class Session(BaseModel):
+    """sessions 的一行；messages、tool_calls、Anchor 和定案从各自的表装回。"""
+    session_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    session_key: str = ""
+    is_current: bool = True
+    scope_key: str = ""
+    organization_id: str | None = None
+    tenant_id: str | None = None
+    user_id: str | None = None
+    project_id: str | None = None
+    channel: str = ""
+    author_id: str = ""
+    status: Literal["active", "paused", "completed"] = "active"
+    created_at: int = Field(default_factory=now_ms)
+    updated_at: int = Field(default_factory=now_ms)
+    last_active_at: int = Field(default_factory=now_ms)
+    # 最近一次主模型响应的输入 token；压缩阈值只看它。
+    last_input_tokens: int | None = None
 
-    ## time info
-    created_at:float = Field(default_factory=time.time)
-    updated_at:float = Field(default_factory=time.time) ## 更新时间
-    last_active_at:float = Field(default_factory=time.time) ## 最近启动时间
+    messages: list[Message] = Field(default_factory=list)
+    tool_calls: list[ToolCall] = Field(default_factory=list)
 
-    ## message info
-    messages:list[Message] = Field(default_factory=list)
     @property
     def message_count(self) -> int:
         return len(self.messages)
 
+    def issued_calls(self, message: Message) -> list[ToolCall]:
+        """助手消息发起的工具调用：紧跟其后的 tool 消息依次对应。"""
+        calls = {call.tool_call_id: call for call in self.tool_calls}
+        position = next((i for i, item in enumerate(self.messages) if item.message_id == message.message_id), None)
+        issued = []
+        for following in self.messages[position + 1:] if position is not None else ():
+            if following.role != "tool":
+                break
+            if following.tool_call_id in calls:
+                issued.append(calls[following.tool_call_id])
+        return issued
 
-    ## tool_call info
-    tool_calls:list[ToolCall] = Field(default_factory=list)
+    def assistant_for(self, tool_call_id: str) -> Message | None:
+        """发起这次工具调用的助手消息：它后面的 tool 消息依次对应。"""
+        previous = None
+        for message in self.messages:
+            if message.role == "assistant":
+                previous = message
+            elif message.role == "tool":
+                if message.tool_call_id == tool_call_id:
+                    return previous
+            else:
+                previous = None
+        return None
 
-    summary:str = Field(default_factory=str,description="legacy session summary")## 仅用于旧 Anchor 迁移
     context_anchor:Anchor|dict|None = Field(
         default=None,
         description="Perception v2 结构化 Anchor；覆盖账本由 PerceptionBuilder 校验",
@@ -169,9 +190,6 @@ class Session(BaseModel): ## 包含字段较为全面  7.13 ✅️  提供add me
         default_factory=dict,
         description="上下文准入定案，按 message_id 索引；只影响发给模型的投影，不改 messages",
     )
-
-    ## 运行期路由键（不进 LLM；由 Gateway 写入）
-    session_key: str = Field(default_factory=str, description="逻辑会话槽 agent:...")
 
     @field_validator("context_anchor", mode="before")
     @classmethod
@@ -207,7 +225,7 @@ class Session(BaseModel): ## 包含字段较为全面  7.13 ✅️  提供add me
         msg.session_id = self.session_id
         msg.seq_id = len(self.messages)
         self.messages.append(msg)
-        now = time.time()
+        now = now_ms()
         self.updated_at = now
         self.last_active_at = now
         return msg
@@ -222,6 +240,7 @@ class TurnResult(BaseModel):
     completed: bool = True
     interrupted: bool = False
     error: str | None = None
+    persistence_error: str | None = None
 
 
 class SessionReset(BaseModel):

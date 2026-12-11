@@ -1,9 +1,11 @@
 """只依据账本和外部回执恢复；查询不可见不等于确认未执行。"""
 import uuid
-from agent.types.memory.scope import MemoryScope
+from dataclasses import replace
+from agent.types.memory.scope import require_scope_key
 from agent.types.model import ToolCallRequest
-from agent.types.tools import ToolCallResult, ToolTurnContext
-from agent.types.action.execution import ToolContext, now_ms
+from agent.types.tools import ToolCallResult, tool_output
+from .context import ActionContext
+from agent.types.action.execution import now_ms
 
 
 class ActionRecovery:
@@ -14,7 +16,7 @@ class ActionRecovery:
         runtime = self.runtime
         recovered = []
         for item in runtime.ledger.list(scope_key=scope_key, unfinished=True):
-            if runtime.dispatch.is_active(item.entry_id):
+            if runtime._execution.is_active(item.entry_id):
                 recovered.append(item)
                 continue
             if item.lease_expires_at and item.lease_expires_at > now_ms():
@@ -47,10 +49,11 @@ class ActionRecovery:
                 recovered.append(item)
                 continue
             item = runtime.ledger.update(item, changes={"recovery_count": item.recovery_count + 1}, event_type="recovery_query")
-            context = ToolContext.model_validate(item.context)
-            if context.memory_identity:
-                context = context.model_copy(update={"memory_scope": MemoryScope.model_validate(context.memory_identity)})
-            context = context.model_copy(update={"turn_id": "recovery:" + uuid.uuid4().hex,
+            context = ActionContext.model_validate(item.context)
+            if context.memory_scope:
+                require_scope_key(context.memory_scope, item.scope_key)
+            context = context.model_copy(update={"invocation": replace(context.invocation,
+                turn_id="recovery:" + uuid.uuid4().hex),
                 "plan_id": None, "step_id": None, "step_lease_token": None, "target_ref": None, "target_version": None,
                 "contract_hashes": {name: runtime.catalog.contract_hash(name) for name in context.toolset.tools
                                     if runtime.catalog.get(name)}})
@@ -61,15 +64,17 @@ class ActionRecovery:
             if "external_ref" in properties and item.external_ref:
                 args["external_ref"] = item.external_ref
             request = ToolCallRequest(id=uuid.uuid4().hex, name=policy.recovery_tool, arguments=args)
-            call = runtime.handler.handle_batch((request,), ToolTurnContext.from_action(context))[0]
-            data = call.result_data or {}
+            call = runtime._execution.execute((request,), context.invocation, context)[0]
+            data = call.result_json or {}
             current = runtime.ledger.get(item.entry_id)
             if current.effect_state == "succeeded":
                 recovered.append(current)
                 continue
             if call.ok and data.get("status") == "succeeded":
-                raw = ToolCallResult(ok=True, result_text="外部系统确认成功", data=data.get("result") or data)
-                _, current = runtime.dispatch.settle(current, raw, context, item.effective_args, policy)
+                payload = data.get("result") or data
+                fields = payload if isinstance(payload, dict) else {}
+                raw = ToolCallResult(ok=True, output=tool_output("外部系统确认成功", **fields))
+                _, current = runtime._execution.settle(current, raw, context, item.effective_args, policy)
             elif call.ok and data.get("status") == "failed" and data.get("confirmed_no_effect") is True:
                 current = runtime.ledger.update(current, changes={"effect_state": "failed", "phase": "finished",
                     "lease_expires_at": None}, event_type="confirmed_no_effect", evidence=data)
@@ -107,9 +112,9 @@ class ActionRecovery:
             raise ValueError("补偿引用不匹配")
         arguments = {**arguments, reference_name: reference}
         item = self.runtime.ledger.update(item, changes={"compensation_state": "started"}, event_type="compensation_requested")
-        call = self.runtime.handler.handle_batch((ToolCallRequest(id=uuid.uuid4().hex,
-            name=policy.compensation_tool, arguments=arguments),),
-            ToolTurnContext.from_action(context.model_copy(update={"compensates_entry_id": entry_id})))[0]
+        call = self.runtime._execution.execute((ToolCallRequest(id=uuid.uuid4().hex,
+            name=policy.compensation_tool, arguments=arguments),), context.invocation,
+            context.model_copy(update={"compensates_entry_id": entry_id}))[0]
         compensation = self.runtime.ledger.get(call.action_evidence.ledger_entry_id)
         state = "succeeded" if compensation.effect_state == "succeeded" else (
             "failed" if compensation.effect_state == "failed" else "unknown")

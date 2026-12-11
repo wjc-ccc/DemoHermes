@@ -5,12 +5,12 @@
 ### 当前状态（2026-10-10）
 
 - CLI / HTTP（frontier 前端）双入口；Gateway 双队列调度 + AgentLoop 工具内循环
-- Memory 使用有界 `MEMORY.md` 手册、最多三张关键词经验卡片和按需 `memory_search` / `memory_read` / `memory_edit` 工具；完成对话按 1、2、3、4、5 轮渐进批处理，校验通过的卡片直接可用。
-- 统一持久化入口 `RuntimeStorage.open`，运行库 `data/agent.db` 保留原文、卡片版本、手册版本、作业和 Trace。详见 [SQLite 与 Memory 存储](docs/sqlite-memory-storage.md) 和 [当前 Memory 运行链路](docs/recognitionDocs/memory.md)。
+- Memory 使用有界 `MEMORY.md` 手册、最多三张 BM25 经验卡片和按需 `memory_search` / `memory_read` / `memory_edit` 工具；完成对话每 5 轮或空闲 60 秒异步提取，校验通过直接入库；实际曝光在空闲 180 秒后反思，协议见 [最小记忆协议](docs/memory-minimal-contract.md)。
+- 统一持久化入口 `RuntimeStorage.open`，运行库 `data/agent.db` 保留原文、卡片版本、手册版本、作业和 Trace。详见 [SQLite 与 Memory 存储](docs/sqlite-memory-storage.md) 和 [Memory](agent/core/docs/memory.md)。
   会话始终保存到 SQLite，Memory 和 Action 开关不影响对话落库与重启恢复。
 - 历史设计方案保留在 `docs/aiDocs/`，其中旧 Hot/Daily/Provider 方案不代表当前生产路径。
 
-架构从 [AgentRuntime 运行架构](docs/runtime-architecture.md) 开始：从装配、请求、审批执行和提交时序说明模块职责。细节入口见 [架构认知文档](docs/recognitionDocs/README.md)。
+架构从 [AgentRuntime 运行架构](docs/runtime-architecture.md) 开始。各模块现行做法见 [agent/core/docs](agent/core/docs/README.md)。
 
 ### 项目结构速览
 
@@ -37,3 +37,5 @@ DemoCursor/
 ```
 
 Skill Evolution 已删除；普通技能选择、加载、管理和通用评测保留。开关组合和维护入口见 Runtime 架构。
+
+流程中的超参数与规则统一在 `agent/types/` 的对应模块配置结构中定义，装配入口为 `RuntimeConfig`。可直接传入配置对象，或用 `python main.py --config runtime-config.example.json` 加载覆盖项；密钥与服务地址仍走 `.env`。模块对应表、加载优先级与使用示例见 [流程配置](docs/configuration.md)。

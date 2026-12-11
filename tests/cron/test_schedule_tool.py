@@ -24,16 +24,16 @@ def tool(tmp_path):
 def test_add_list_remove_scoped(tool):
     added = tool.execute({"action": "add", "text": "喝水", "every_minutes": 30}, context=_ctx(ALICE))
     assert added.ok, added.error
-    job_id = added.data["job"]["job_id"]
+    job_id = added.output["job"]["job_id"]
 
-    assert tool.execute({"action": "list"}, context=_ctx(BOB)).data["jobs"] == []
+    assert tool.execute({"action": "list"}, context=_ctx(BOB)).output["jobs"] == []
     listed = tool.execute({"action": "list"}, context=_ctx(ALICE))
-    assert [job["job_id"] for job in listed.data["jobs"]] == [job_id]
-    assert "当前时间" in listed.result_text
+    assert [job["job_id"] for job in listed.output["jobs"]] == [job_id]
+    assert "当前时间" in listed.text
 
     assert tool.execute({"action": "remove", "job_id": job_id}, context=_ctx(BOB)).ok is False
     assert tool.execute({"action": "remove", "job_id": job_id}, context=_ctx(ALICE)).ok is True
-    assert tool.execute({"action": "list"}, context=_ctx(ALICE)).data["jobs"] == []
+    assert tool.execute({"action": "list"}, context=_ctx(ALICE)).output["jobs"] == []
 
 
 @pytest.mark.parametrize("channel", ["frontier", "cli"])
@@ -50,16 +50,16 @@ def test_requires_exactly_one_timing(tool):
     assert not none.ok and not both.ok and not past.ok
 
 
-def test_mail_only_for_owner(tool, monkeypatch):
-    monkeypatch.setenv("NETEASE_MAIL_OWNER", "ou_alice")
+def test_mail_only_for_user_with_bound_mailbox(tmp_path):
+    alice_dir = tmp_path / build_memory_scope(ALICE).storage_key
+    tool = ScheduleTool(JobStore(tmp_path), is_bound=lambda directory: directory == alice_dir)
     denied = tool.execute({"action": "add", "kind": "mail", "every_minutes": 10}, context=_ctx(BOB))
-    assert denied.ok is False and "ou_bob" in denied.error
+    assert denied.ok is False and "bind_mailbox" in denied.error
     allowed = tool.execute({"action": "add", "kind": "mail", "every_minutes": 10}, context=_ctx(ALICE))
     assert allowed.ok, allowed.error
-    assert allowed.data["job"]["kind"] == "mail"
+    assert allowed.output["job"]["kind"] == "mail"
 
 
-def test_mail_denied_without_owner_config(tool, monkeypatch):
-    monkeypatch.delenv("NETEASE_MAIL_OWNER", raising=False)
+def test_mail_denied_by_default(tool):
     result = tool.execute({"action": "add", "kind": "mail", "every_minutes": 10}, context=_ctx(ALICE))
     assert result.ok is False

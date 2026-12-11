@@ -1,13 +1,14 @@
+from agent.types.tools import tool_output
 """银行独立数据库已提交后直接终止进程，验证真实 crash window。"""
 from agent.types.tools import ToolInvocationContext
-from tests.loop_fakes import action_turn
+from conftest import action_turn, Provider
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import uuid
-from agent.core.action.catalog import ActionToolCatalog
+from agent.core.tools.module import Tools
 from agent.types.action.config import ActionConfig
 from agent.types.action.policy import ToolPolicy, Toolset
 from agent.core.action.runtime import ActionRuntime
@@ -17,7 +18,7 @@ from agent.types.conversation import Session, Message
 from agent.types.model import ToolCallRequest
 from agent.core.storage.sqlite.runtime_storage import RuntimeStorage
 from agent.core.tools.base import Tool
-from agent.types.tools import ToolCallResult
+from agent.types.tools import ToolCallResult, ActionContract
 
 
 class DurablePay(Tool):
@@ -32,7 +33,7 @@ class DurablePay(Tool):
             conn.execute("INSERT OR IGNORE INTO payments VALUES (?,?)", (key, arguments["obligation_id"]))
         if self.crash:
             os._exit(7)
-        return ToolCallResult(data={"external_ref": "bank:" + key})
+        return ToolCallResult(output=tool_output("", **({"external_ref": "bank:" + key})))
 
 
 class DurableQuery(Tool):
@@ -44,8 +45,8 @@ class DurableQuery(Tool):
     def execute(self, arguments, *, context):
         with sqlite3.connect(self.bank_path) as conn:
             found = conn.execute("SELECT 1 FROM payments WHERE payment_key=?", (arguments["idempotency_key"],)).fetchone()
-        return ToolCallResult(data={"status": "succeeded", "result": {"external_ref": "bank:" + arguments["idempotency_key"]}} if found
-                              else {"status": "not_found"})
+        return ToolCallResult(output=tool_output("", **({"status": "succeeded", "result": {"external_ref": "bank:" + arguments["idempotency_key"]}} if found
+                              else {"status": "not_found"})))
 
 
 class DurableAdapter(BuiltinToolAdapter):
@@ -57,12 +58,14 @@ def durable_runtime(agent_path, bank_path, *, crash=False):
     with sqlite3.connect(bank_path) as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS payments(payment_key TEXT PRIMARY KEY, obligation TEXT)")
     storage = RuntimeStorage.open(agent_path, extra_schema_dirs=(schema_directory(),))
-    catalog = ActionToolCatalog()
+    catalog = Tools()
     pay, query = DurablePay(bank_path, crash), DurableQuery(bank_path)
     policy = ToolPolicy(when_to_use="发薪", when_not_to_use="没有业务义务时", effect="external", risk="high",
                         idempotency="keyed", key_fields=("obligation_id",), recovery_tool="query")
-    catalog.register(pay, policy, DurableAdapter(pay))
-    catalog.register(query, ToolPolicy(when_to_use="查单", when_not_to_use="付款"), DurableAdapter(query))
+    pay.action_contract = ActionContract(policy=policy, adapter=DurableAdapter(pay))
+    catalog.load(Provider(pay))
+    query.action_contract = ActionContract(policy=ToolPolicy(when_to_use="查单", when_not_to_use="付款"), adapter=DurableAdapter(query))
+    catalog.load(Provider(query))
     return ActionRuntime(storage.db, catalog, config=ActionConfig(toolsets=(Toolset(tools=catalog.names(), max_risk="high"),)))
 
 
@@ -74,9 +77,9 @@ from test_crash_recovery import durable_runtime
 from agent.types.conversation import Session, Message
 from agent.types.model import ToolCallRequest
 runtime = durable_runtime(sys.argv[1], sys.argv[2], crash=True)
-from tests.loop_fakes import action_turn
+from conftest import action_turn, Provider
 context = action_turn(runtime, Session(author_id='u'), Message(), turn_id='crashing-turn')
-runtime.handler.handle_batch((ToolCallRequest(id='crash-call', name='pay', arguments={'obligation_id': 'E0007'}),), context)
+context.execute((ToolCallRequest(id='crash-call', name='pay', arguments={'obligation_id': 'E0007'}),))
 """
     environment = dict(os.environ)
     environment["PYTHONPATH"] = os.pathsep.join((str(Path(__file__).parent), str(Path(__file__).resolve().parents[2])))
@@ -90,7 +93,7 @@ runtime.handler.handle_batch((ToolCallRequest(id='crash-call', name='pay', argum
         restarted.ledger.update(item, changes={"lease_expires_at": 0}, event_type="lease_expired")
         assert restarted.recover()[0].effect_state == "succeeded"
         ctx = action_turn(restarted, Session(author_id="u"), Message(), turn_id="restarted-turn")
-        replay = restarted.handler.handle_batch((ToolCallRequest(id=uuid.uuid4().hex, name="pay", arguments={"obligation_id": "E0007"}),), ctx)[0]
+        replay = ctx.execute((ToolCallRequest(id=uuid.uuid4().hex, name="pay", arguments={"obligation_id": "E0007"}),))[0]
         assert replay.ok
         with sqlite3.connect(bank_path) as conn:
             assert conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 1

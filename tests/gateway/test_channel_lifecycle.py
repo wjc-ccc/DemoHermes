@@ -1,5 +1,6 @@
 """Gateway 是渠道停止与出站投递记账的唯一责任方。"""
 from __future__ import annotations
+from tests.agent_fakes import make_gateway
 
 import threading
 
@@ -38,7 +39,7 @@ def _reply():
 
 
 def test_success_counted_once_and_channel_stopped(session_store):
-    gateway = Gateway(loop=object(), store=session_store)
+    gateway = make_gateway(agent=None, store=session_store)
     channel = RecordingChannel()
     gateway.register_channel(channel)
     gateway.start()
@@ -54,7 +55,7 @@ def test_success_counted_once_and_channel_stopped(session_store):
 
 
 def test_failed_delivery_counted_once(session_store):
-    gateway = Gateway(loop=object(), store=session_store)
+    gateway = make_gateway(agent=None, store=session_store)
     channel = RecordingChannel(fail=True)
     gateway.register_channel(channel)
     gateway.start()

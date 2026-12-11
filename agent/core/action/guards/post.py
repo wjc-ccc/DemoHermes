@@ -11,12 +11,12 @@ class PostGuard:
         if self.catalog.contract_hash(name) != context.contract_hashes.get(name):
             return GateDecision(verdict="block", layer="post", reasons=("contract_drift",))
         output = result.model_dump(mode="json")
-        schema = entry["output_schema"]
+        schema = entry.action_contract.output_schema
         if result.ok and schema is not None:
-            errors = list(Draft202012Validator(schema).iter_errors(result.data))
+            errors = list(Draft202012Validator(schema).iter_errors({key: value for key, value in result.output.items() if key != "text"}))
             if errors:
                 return GateDecision(verdict="block", layer="post", reasons=("invalid_output",))
-        for guard in entry["post_guards"]:
+        for guard in entry.action_contract.post_guards:
             decision = guard(result, context)
             if decision.verdict != "accept":
                 return decision

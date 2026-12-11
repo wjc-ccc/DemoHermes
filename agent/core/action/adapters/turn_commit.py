@@ -10,7 +10,7 @@ class ActionTurnCommitHook:
 
     def _pending(self, conn, session, turn):
         for call in session.tool_calls:
-            if call.trajectory_id != turn.turn_id:
+            if call.turn_id != turn.turn_id:
                 continue
             evidence = call.action_evidence
             if evidence is None or not evidence.deferred_commit or evidence.replayed:
@@ -22,13 +22,13 @@ class ActionTurnCommitHook:
     def before_commit(self, conn, session, turn):
         for call in session.tool_calls:
             evidence = call.action_evidence
-            if (evidence is not None and turn.completed and not turn.interrupted and call.ok and call.trajectory_id == turn.turn_id
+            if (evidence is not None and turn.status == "completed" and call.ok and call.turn_id == turn.turn_id
                 and evidence.deferred_commit and not evidence.replayed):
                 current = self.ledger.get(evidence.ledger_entry_id, conn=conn)
                 if not current or current.phase != "prepared":
                     raise ActionConflictError("deferred_commit_lease_lost")
         for call, item in self._pending(conn, session, turn):
-            if not turn.completed or turn.interrupted or not call.ok:
+            if turn.status != "completed" or not call.ok:
                 continue
             submitted = call.pending_mutation
             prepared = ToolCallResult.model_validate(item.raw_output).pending_mutation
@@ -38,9 +38,9 @@ class ActionTurnCommitHook:
             if (item.lease_token != call.action_evidence.lease_token or not claim
                 or claim[0] != item.lease_token or not item.lease_expires_at or item.lease_expires_at <= now_ms()):
                 raise ActionConflictError("deferred_commit_lease_lost")
-            if turn.completed and not turn.interrupted:
-                row = conn.execute("SELECT revision FROM memory_cards WHERE id=? AND scope_key=?",
-                                   (item.effective_args["item_id"], item.scope_key)).fetchone()
+            if turn.status == "completed":
+                row = conn.execute("SELECT revision FROM memory_cards WHERE card_id=? AND scope_key=?",
+                                   (item.effective_args["card_id"], item.scope_key)).fetchone()
                 if not row or str(row[0]) != item.resource_version:
                     raise ActionConflictError("stale_precondition")
 
@@ -49,9 +49,9 @@ class ActionTurnCommitHook:
         if evidence is None or not evidence.deferred_commit:
             return
         item = self.ledger.get(evidence.ledger_entry_id, conn=conn)
-        receipt = {"item_id": card.item_id, "revision": card.revision, "content_hash": card.content_hash}
+        receipt = {"card_id": card.card_id, "revision": card.revision}
         updated = self.ledger.update(item, changes={"effect_state": "succeeded", "phase": "finished",
-            "external_ref": f"card:{card.item_id}:{card.revision}", "lease_expires_at": None},
+            "external_ref": f"card:{card.card_id}:{card.revision}", "lease_expires_at": None},
             event_type="turn_commit_confirmed", evidence=receipt, conn=conn)
         self.ledger.release(updated, conn=conn)
 

@@ -70,6 +70,8 @@ export const useTraceStore = defineStore('traces', () => {
       error.value = disabled.value ? '' : result.error || '读取 trace 失败'
       return
     }
+    error.value = ''
+    disabled.value = false
     sheet.value = result.data
     note.value = result.data?.note ?? null
     persisted.value = result.data?.persisted ?? true
@@ -80,6 +82,12 @@ export const useTraceStore = defineStore('traces', () => {
     if (value === undefined) delete next[column]
     else next[column] = value
     filters.value = next
+    offset.value = 0
+    await loadSheet()
+  }
+
+  async function setFilters(value: Record<string, FilterValue>) {
+    filters.value = { ...value }
     offset.value = 0
     await loadSheet()
   }
@@ -110,6 +118,7 @@ export const useTraceStore = defineStore('traces', () => {
     refresh,
     select,
     setFilter,
+    setFilters,
     prev,
     next,
   }

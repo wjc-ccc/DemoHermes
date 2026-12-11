@@ -25,13 +25,13 @@ class AgentLoopTrace:
     def tool_result(self, record, context):
         data = {
             "tool_call_id": record.tool_call_id, "name": record.tool_name,
-            "ok": record.ok, "result_preview": (record.result_text or "")[:100],
-            "error": record.error, "duration_ms": record.duration_ms,
+            "ok": record.ok, "result_preview": record.text[:self.events.config.tool_preview_chars],
+            "error": record.error_text, "duration_ms": record.duration_ms,
         }
         if record.action_evidence is not None:
             data.update(ledger_entry_id=record.action_evidence.ledger_entry_id,
                         action_status=record.action_evidence.status)
         self.events.publish(LoopEvent(
-            type="tool_call_result", turn_id=record.trajectory_id, session_id=record.session_id,
+            type="tool_call_result", turn_id=record.turn_id, session_id=record.session_id,
             session_key=context.session_key, data=data,
         ))

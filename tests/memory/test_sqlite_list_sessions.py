@@ -1,26 +1,21 @@
 """SqliteSessionStore.list_sessions — SQLite 会话观测面。"""
 from agent.core.storage.sqlite.runtime_storage import RuntimeStorage
 from agent.types.conversation import Message
-from agent.types.memory.scope import MemoryScope
+from agent.types.memory.scope import IdentityScope
 from agent.core.storage.sqlite.session_store import SqliteSessionStore
 from agent.types.memory.source import TurnRecord
 
-_SCOPE = MemoryScope(tenant_id="frontier", user_id="web-user")
+_SCOPE = IdentityScope(tenant_id="frontier", user_id="web-user")
 
 
 def _turn(session, *, turn_id="t1"):
     return TurnRecord(
         turn_id=turn_id,
         session_id=session.session_id,
-        scope=_SCOPE,
         user_message_id=session.messages[-1].message_id,
-        assistant_message_ids=(),
-        tool_call_ids=(),
-        started_at=1000.0,
-        finished_at=1001.0,
-        completed=True,
-        interrupted=False,
-        error=None,
+        started_at=1000,
+        finished_at=1001,
+        status="completed",
     )
 
 

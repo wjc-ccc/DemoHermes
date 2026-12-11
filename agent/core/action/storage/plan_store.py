@@ -63,7 +63,9 @@ class SqlitePlanStore:
         updated = plan.model_copy(update={"steps": tuple(updated_step if item.step_id == step_id else item for item in plan.steps)})
         return self.save(updated, expected_revision=plan.revision, conn=conn)
 
-    def claim(self, plan_id, *, lease_ms=300000):
+    def claim(self, plan_id, *, lease_ms=None):
+        from agent.types.action.config import ActionConfig
+        lease_ms = ActionConfig().plan_lease_ms if lease_ms is None else lease_ms
         with self.db.write() as conn:
             plan = self.get(plan_id, conn=conn)
             done = {step.step_id for step in plan.steps if step.status == "done"}

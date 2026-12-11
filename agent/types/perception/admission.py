@@ -15,7 +15,7 @@ class AdmissionBand(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    usage: float = Field(gt=0.0, le=1.0)
+    usage: float = Field(ge=0.0, le=1.0)
     defer_below: float = Field(ge=0.0, le=1.0)
     trim_below: float = Field(ge=0.0, le=1.0)
 
@@ -28,27 +28,25 @@ class AdmissionBand(BaseModel):
 
 
 _DEFAULT_BANDS = (
-    AdmissionBand(usage=0.50, defer_below=0.15, trim_below=0.50),
-    AdmissionBand(usage=0.70, defer_below=0.25, trim_below=0.60),
-    AdmissionBand(usage=0.85, defer_below=0.35, trim_below=0.70),
+    AdmissionBand(usage=0.0, defer_below=0.15, trim_below=0.50),
+    AdmissionBand(usage=0.30, defer_below=0.25, trim_below=0.60),
+    AdmissionBand(usage=0.50, defer_below=0.35, trim_below=0.70),
 )
 
 
 ### admission的策略 如何设定admit的处理参数（包含jev参数 和 处理字段参数）
 class AdmissionConfig(BaseModel):
-    """准入配置：开关、档位、裁剪长度，以及判官和先验的混合权重。"""
+    """准入配置：开关、档位、裁剪长度，以及判官与相关度的混合权重。"""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     mode: AdmissionMode = "off"
-    # 按 usage 升序；低于第一档不产生新定案。
+    # 按 usage 升序；默认从 0 开始，每次构建都判断新候选，用量只调整裁剪力度。
     bands: tuple[AdmissionBand, ...] = _DEFAULT_BANDS
     # 短于该字数的工具结果不值得判。
     min_chars: int = Field(default=2000, ge=1)
     # 至少隔这么多个 user 轮次才可判；1 表示只判此前的轮次。
     min_age_turns: int = Field(default=1, ge=1)
-    # 判官看到的结果开头字数。
-    judge_head_chars: int = Field(default=600, ge=1)
     # trim 保留的首尾各多少字。
     edge_chars: int = Field(default=600, ge=1)
     # 单次构建最多送判的条目数，按字数从大到小。
@@ -57,25 +55,21 @@ class AdmissionConfig(BaseModel):
     readback: bool = True
     # 有判官：judge_weight * 仍需要的概率 + (1 - judge_weight) * 相关度。
     judge_weight: float = Field(default=0.8, ge=0.0, le=1.0)
-    # 判官缺席：prior_weight * 类别先验 + (1 - prior_weight) * 相关度。
-    prior_weight: float = Field(default=0.6, ge=0.0, le=1.0)
     trim_min_saving: int = Field(default=200, ge=0)
     min_kind_probability: float = Field(default=0.5, gt=0.0, le=1.0)
-    prior_error: float = Field(default=0.30, ge=0.0, le=1.0)
-    prior_listing: float = Field(default=0.30, ge=0.0, le=1.0)
-    prior_log: float = Field(default=0.25, ge=0.0, le=1.0)
-    prior_content: float = Field(default=0.55, ge=0.0, le=1.0)
-    prior_data: float = Field(default=0.65, ge=0.0, le=1.0)
-    prior_other: float = Field(default=0.50, ge=0.0, le=1.0)
 
-    def prior(self, kind: str | None) -> float:
-        return {
-            "error": self.prior_error,
-            "listing": self.prior_listing,
-            "log": self.prior_log,
-            "content": self.prior_content,
-            "data": self.prior_data,
-        }.get(kind or "", self.prior_other)
+    common_terms: frozenset[str] = frozenset({
+        "src", "lib", "test", "tests", "index", "main", "packages", "node_modules",
+        "dist", "build", "true", "false", "null", "none", "grep", "find", "cat",
+        "head", "tail", "echo", "bash", "read", "edit", "write", "with", "from",
+        "this", "that", "the", "and", "json", "path", "file", "query",
+    })
+    max_terms: int = Field(default=16, ge=1)
+    live_text_chars: int = Field(default=4000, ge=1)
+    call_chars: int = Field(default=160, ge=1)
+    term_source_chars: int = Field(default=400, ge=1)
+    min_term_chars: int = Field(default=3, ge=1)
+    neutral_relevance: float = Field(default=0.5, ge=0, le=1)
 
     @model_validator(mode="after")
     def _sorted_bands(self) -> "AdmissionConfig":

@@ -1,6 +1,6 @@
-"""上下文准入的判官 Adapter：只回答有界问题并给概率，失败由准入层兜底。
+"""上下文准入的判官 Adapter：读取完整工具结果并给概率，失败时准入保留原文。
 
-判官看到的是小状态（调用描述、结果开头、字数、轮龄），不是正文全文。
+判官收到完整工具结果、调用参数及用户目标，不截取正文或参数片段。
 SystemOneContextJudge 只实现 System One 协议，端点、模型、密钥全部注入；
 具体用哪个 provider 由 agent/core/provider.py 的 build_context_judge 决定。
 替换 provider 时只需实现 ContextJudge 协议。
@@ -14,18 +14,12 @@ from typing import Sequence
 import httpx
 
 from agent.core.perception.errors import ContextJudgeError
+from agent.types.perception.judge import JudgeConfig
+from agent.types.observability import ObservabilityConfig
+from agent.types.perception.admission import AdmissionConfig
 from agent.types.perception.judge import ContextJudgeRequest, ContextJudgeResult
 
 # 选择题必须带逃生选项 other，否则无关输入也会被高置信地塞进某一类。
-KIND_CRITERIA = {
-    "error": "An error or failure message",
-    "listing": "File names, search hits or a list of matches",
-    "content": "Source code or document text",
-    "log": "Build, test, command or progress output",
-    "data": "Facts or values looked up for the task",
-    "other": "Something else",
-}
-_MAX_ERROR_DETAIL = 300
 _MAX_BATCH_ITEMS = 4  # System One 每次最多 8 道题，每条结果占 choice + noul 两题。
 
 
@@ -38,15 +32,17 @@ class SystemOneContextJudge:
         api_key: str,
         base_url: str,
         model: str,
-        timeout: float = 6.0,
-        batch_size: int = 4,
-        max_workers: int = 4,
-        min_kind_probability: float = 0.5,
+        timeout: float = JudgeConfig().timeout_seconds,
+        batch_size: int = JudgeConfig().batch_size,
+        max_workers: int = JudgeConfig().max_workers,
+        min_kind_probability: float = AdmissionConfig().min_kind_probability,
         client: httpx.Client | None = None,
+        config: JudgeConfig | None = None,
     ) -> None:
         """端点、模型、密钥由 provider 配置注入；client 仅供测试替换传输层。"""
         if not api_key or not base_url or not model:
             raise ValueError("SystemOneContextJudge 需要 api_key、base_url 和 model")
+        self.config = config or JudgeConfig()
         self._api_key = api_key
         self._base_url = base_url.rstrip("/")
         self._model = model
@@ -62,7 +58,7 @@ class SystemOneContextJudge:
     def judge(
         self, requests: Sequence[ContextJudgeRequest]
     ) -> list[ContextJudgeResult]:
-        """按 batch_size 切批并发请求；任一批失败即整体失败，交给兜底。"""
+        """按 batch_size 切批并发请求；任一批失败即整体失败，保留原文。"""
         if not requests:
             return []
         batches = [
@@ -88,7 +84,7 @@ class SystemOneContextJudge:
             field = f"i{index}"
             state[field] = {
                 "call": request.call,
-                "result": request.result_head,
+                "result": request.result_text,
                 "result_chars": request.result_chars,
                 "age_turns": request.age_turns,
                 "tool_calls_since": request.calls_since,
@@ -96,7 +92,7 @@ class SystemOneContextJudge:
             questions[f"k{index}"] = {
                 "type": "choice",
                 "instructions": f"What is `{field}.result`?",
-                "criteria": KIND_CRITERIA,
+                "criteria": self.config.kind_criteria,
             }
             questions[f"n{index}"] = {
                 "type": "noul",
@@ -111,7 +107,7 @@ class SystemOneContextJudge:
         return [
             ContextJudgeResult(
                 item_id=request.item_id,
-                kind=_kind_of(answers.get(f"k{index}"), min_probability=self._min_kind_probability),
+                kind=_kind_of(answers.get(f"k{index}"), min_probability=self._min_kind_probability, criteria=self.config.kind_criteria),
                 still_needed=_probability_of(answers.get(f"n{index}")),
             )
             for index, request in enumerate(batch, start=1)
@@ -138,7 +134,7 @@ class SystemOneContextJudge:
             raise ContextJudgeError("unreachable", type(exc).__name__) from exc
         if response.status_code >= 400:
             raise ContextJudgeError(
-                f"http_{response.status_code}", _error_message(response)
+                f"http_{response.status_code}", _error_message(response, limit=self.config.error_detail_chars)
             )
         try:
             body = response.json()
@@ -149,18 +145,19 @@ class SystemOneContextJudge:
         return body
 
 
-def _kind_of(raw: object, *, min_probability: float = 0.5) -> str | None:
+def _kind_of(raw: object, *, min_probability: float = AdmissionConfig().min_kind_probability, criteria=None) -> str | None:
     """取选中类别；逃生选项或概率过低视为没有答案。"""
+    criteria = JudgeConfig().kind_criteria if criteria is None else criteria
     if not isinstance(raw, dict):
         return None
     choice = raw.get("choice")
-    if not isinstance(choice, str) or choice not in KIND_CRITERIA or choice == "other":
+    if not isinstance(choice, str) or choice not in criteria or choice == "other":
         return None
     probabilities = raw.get("probabilities")
     if isinstance(probabilities, dict):
         probability = probabilities.get(choice)
         if (isinstance(probability, bool) or not isinstance(probability, (int, float))
-                or not math.isfinite(probability) or probability < min_probability):
+                or not math.isfinite(probability) or not min_probability <= probability <= 1):
             return None
     return choice
 
@@ -170,12 +167,13 @@ def _probability_of(raw: object) -> float | None:
     if not isinstance(raw, dict):
         return None
     value = raw.get("noul")
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or not 0 <= value <= 1):
         return None
-    return min(1.0, max(0.0, float(value)))
+    return float(value)
 
 
-def _error_message(response: httpx.Response) -> str:
+def _error_message(response: httpx.Response, *, limit=None) -> str:
     """读取 {error:{message}} / {error} / {message} / {detail} 中的错误说明。"""
     try:
         body = response.json()
@@ -192,7 +190,7 @@ def _error_message(response: httpx.Response) -> str:
             message = body["message"]
         elif isinstance(body.get("detail"), str):
             message = body["detail"]
-    return (message or f"HTTP {response.status_code}")[:_MAX_ERROR_DETAIL]
+    return (message or f"HTTP {response.status_code}")[:JudgeConfig().error_detail_chars if limit is None else limit]
 
 
 def _normalize_answers(answers, questions):

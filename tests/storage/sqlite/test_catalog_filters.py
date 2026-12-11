@@ -17,10 +17,13 @@ def test_categorical_filters_apply_before_count_and_pagination(tmp_path):
         )
     databases = {"test": path}
 
+    newest = read_table_page(databases, "test", "examples", limit=1, offset=0,
+                             filters={"category": "a", "status": "active"})
+    assert [row["id"] for row in newest["rows"]] == [5]
     page = read_table_page(databases, "test", "examples", limit=1, offset=1,
                            filters={"category": "a", "status": "active"})
     assert page["total"] == 2
-    assert [row["id"] for row in page["rows"]] == [5]
+    assert [row["id"] for row in page["rows"]] == [1]
     assert page["filter_options"]["category"] == [None, "a", "b"]
     assert "created_at" not in page["filter_options"]
     assert "id" not in page["filter_options"]

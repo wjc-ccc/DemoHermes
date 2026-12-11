@@ -10,12 +10,12 @@ from agent.core.model.deepseek import DeepSeekModel
 from agent.core.perception.perception_judge import SystemOneContextJudge
 from agent.core.perception.perception_engine import PerceptionBuilder
 from agent.core.tools.base import Tool
-from agent.core.tools.registry import ToolRegistry
+from tests.agent_fakes import ToolSet
 from agent.types.conversation import Message, Session
 from agent.types.model import ModelResponse, ToolCallRequest
 from agent.types.perception.judge import ContextJudgeRequest
 from agent.types.tools import ToolCallResult
-from tests.loop_fakes import make_loop
+from tests.agent_fakes import make_agent, run_agent_turn
 
 
 class CountingTool(Tool):
@@ -27,7 +27,7 @@ class CountingTool(Tool):
 
     def execute(self, arguments, *, context):
         self.executions += 1
-        return ToolCallResult(result_text='executed')
+        return ToolCallResult(output={"text": 'executed'})
 
 
 def provider_response(provider, value):
@@ -56,17 +56,17 @@ def test_loop_never_executes_non_object_tool_arguments(provider, value):
             return first if self.calls == 1 else ModelResponse(text='参数错误，等待修正。')
 
     tool = CountingTool()
-    registry = ToolRegistry()
+    registry = ToolSet()
     registry.register(tool)
     session = Session()
-    result = make_loop(Model(), tools=registry, model_retries=0).run_turn(session, Message(content_text='probe'))
+    result = run_agent_turn(make_agent(Model(), tools=registry, model_retries=0), session, Message(content_text='probe'))
     assert result.completed
     assert tool.executions == 0
     assert not session.tool_calls[0].ok
-    assert 'invalid_argument_syntax' in session.tool_calls[0].error
-    assert json.loads(session.tool_calls[0].arguments_raw) == value
-    # 错误原文仍留档，但转换给Anthropic的配对消息必须满足input对象协议。
-    _, outbound = ClaudeModel._convert_messages([PerceptionBuilder._map_message(m) for m in session.messages])
+    assert 'invalid_argument_syntax' in session.tool_calls[0].error_text
+    assert session.tool_calls[0].arguments_json == {}
+    # 非法参数不入库；回注给 Anthropic 的配对消息必须满足 input 对象协议。
+    _, outbound = ClaudeModel._convert_messages([PerceptionBuilder._map_message(m, session) for m in session.messages])
     use = next(block for m in outbound if isinstance(m['content'], list)
                for block in m['content'] if block.get('type') == 'tool_use')
     assert isinstance(use['input'], dict)
@@ -84,10 +84,10 @@ def test_loop_still_executes_valid_empty_object_arguments(provider):
             return first if self.calls == 1 else ModelResponse(text='完成')
 
     tool = CountingTool()
-    registry = ToolRegistry()
+    registry = ToolSet()
     registry.register(tool)
     session = Session()
-    result = make_loop(Model(), tools=registry, model_retries=0).run_turn(session, Message(content_text='probe'))
+    result = run_agent_turn(make_agent(Model(), tools=registry, model_retries=0), session, Message(content_text='probe'))
     assert result.completed and tool.executions == 1 and session.tool_calls[0].ok
 
 
@@ -103,11 +103,11 @@ def test_loop_rejects_malformed_or_mismatched_raw_arguments(raw, arguments):
                     arguments=arguments, arguments_raw=raw)])
             return ModelResponse(text='已收到参数错误')
 
-    tool, registry, session = CountingTool(), ToolRegistry(), Session()
+    tool, registry, session = CountingTool(), ToolSet(), Session()
     registry.register(tool)
-    result = make_loop(Model(), tools=registry, model_retries=0).run_turn(session, Message(content_text='probe'))
+    result = run_agent_turn(make_agent(Model(), tools=registry, model_retries=0), session, Message(content_text='probe'))
     assert result.completed and tool.executions == 0
-    assert session.tool_calls[0].error == 'invalid_argument_syntax'
+    assert session.tool_calls[0].error_text == 'invalid_argument_syntax'
 
 
 @pytest.mark.parametrize('text,with_tool', [('未完成的回答', False), ('', False), ('', True)])
@@ -124,14 +124,16 @@ def test_loop_preserves_truncated_output_without_success_or_tool_execution(text,
             self.calls += 1
             return response
 
-    model, tool, registry, session = Model(), CountingTool(), ToolRegistry(), Session()
+    model, tool, registry, session = Model(), CountingTool(), ToolSet(), Session()
     registry.register(tool)
-    result = make_loop(model, tools=registry, model_retries=2).run_turn(session, Message(content_text='probe'))
+    result = run_agent_turn(make_agent(model, tools=registry, model_retries=2), session, Message(content_text='probe'))
     assert not result.completed
     assert result.error == 'model_output_truncated'
     assert model.calls == 1 and tool.executions == 0
-    assert session.messages[-1].status == 'failed'
-    assert session.messages[-1].content_text == text
+    partial = next(message for message in session.messages if message.source_type == 'failed_turn_partial')
+    assert partial.status == 'failed'
+    assert partial.content_text == text
+    assert result.final_text == 'model_output_truncated'
 
 
 def test_next_turn_does_not_replay_unfinished_tool_protocol():
@@ -146,11 +148,11 @@ def test_next_turn_does_not_replay_unfinished_tool_protocol():
             assert not any(m.get('tool_calls') or m.get('role') == 'tool' for m in messages)
             return ModelResponse(text='恢复正常回答')
 
-    tool, registry, session = CountingTool(), ToolRegistry(), Session()
+    tool, registry, session = CountingTool(), ToolSet(), Session()
     registry.register(tool)
-    loop = make_loop(Model(), tools=registry, model_retries=0)
-    assert not loop.run_turn(session, Message(content_text='first')).completed
-    assert loop.run_turn(session, Message(content_text='second')).completed
+    loop = make_agent(Model(), tools=registry, model_retries=0)
+    assert not run_agent_turn(loop, session, Message(content_text='first')).completed
+    assert run_agent_turn(loop, session, Message(content_text='second')).completed
     assert tool.executions == 0
 
 
@@ -162,19 +164,19 @@ def test_next_turn_does_not_replay_unfinished_tool_protocol():
 def test_production_judge_accepts_observed_shapes_without_dropping_neededness(answers):
     client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={'answers': answers})))
     judge = SystemOneContextJudge(api_key='offline', base_url='https://offline.test', model='test', client=client)
-    request = ContextJudgeRequest(item_id='source', goal='verify', call='read_file', result_head='config',
+    request = ContextJudgeRequest(item_id='source', goal='verify', call='read_file', result_text='config',
         result_chars=40505, age_turns=4, calls_since=18)
     result = judge.judge([request])[0]
     assert result.kind == 'data' and result.still_needed == .2
 
 
-@pytest.mark.parametrize('number', [float('nan'), float('inf'), -float('inf'), True])
+@pytest.mark.parametrize('number', [float('nan'), float('inf'), -float('inf'), True, -0.1, 1.1])
 def test_production_judge_does_not_turn_invalid_probability_into_confidence(number):
     payload = {'answers': {'k1': {'choice': 'data', 'probabilities': {'data': number}}, 'n1': {'noul': number}}}
     client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(
         200, content=json.dumps(payload).encode(), headers={'content-type': 'application/json'})))
     judge = SystemOneContextJudge(api_key='offline', base_url='https://offline.test', model='test', client=client)
-    request = ContextJudgeRequest(item_id='source', goal='verify', call='read_file', result_head='config',
+    request = ContextJudgeRequest(item_id='source', goal='verify', call='read_file', result_text='config',
         result_chars=40505, age_turns=4, calls_since=18)
     result = judge.judge([request])[0]
     assert result.kind is None and result.still_needed is None

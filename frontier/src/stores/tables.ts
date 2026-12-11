@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { getTableRows, listTables } from '@/api/tables'
 import config from '@/config'
-import type { DatabaseCatalog, FilterValue, TablePage, TableSummary } from '@/types/tables'
+import type { DatabaseCatalog, ObservationModule, FilterValue, TablePage, TableSummary } from '@/types/tables'
 
 const DISABLED = 'memory debug disabled'
 
@@ -10,6 +10,8 @@ export const useTableStore = defineStore('tables', () => {
   const loading = ref(false)
   const error = ref('')
   const disabled = ref(false)
+  const modules = ref<ObservationModule[]>([])
+  const fieldGroups = ref<string[]>([])
   const databases = ref<DatabaseCatalog[]>([])
   const selectedDatabase = ref('')
   const selectedTable = ref('')
@@ -36,6 +38,8 @@ export const useTableStore = defineStore('tables', () => {
         error.value = disabled.value ? '' : result.error || '读取表目录失败'
         return
       }
+      modules.value = result.data?.modules || []
+      fieldGroups.value = result.data?.field_groups || []
       databases.value = result.data?.databases || []
       const stillThere = databases.value.some(
         (database) =>
@@ -81,6 +85,8 @@ export const useTableStore = defineStore('tables', () => {
       error.value = disabled.value ? '' : result.error || '读取表数据失败'
       return
     }
+    error.value = ''
+    disabled.value = false
     page.value = result.data
   }
 
@@ -110,6 +116,8 @@ export const useTableStore = defineStore('tables', () => {
     error,
     disabled,
     databases,
+    modules,
+    fieldGroups,
     selectedDatabase,
     selectedTable,
     page,

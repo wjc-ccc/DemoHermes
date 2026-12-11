@@ -21,7 +21,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from agent.core.memory.memory_scope import ensure_scope_dir
-from agent.types.memory.scope import MemoryScope
+from agent.types.memory.scope import IdentityScope
 
 logger = logging.getLogger(__name__)
 
@@ -84,21 +84,26 @@ def _save(directory: Path, jobs: list[CronJob]) -> None:
 
 
 class JobStore:
+    def get_tools(self):
+        from .schedule_tool import ScheduleTool
+        from agent.core.mail.account import is_bound
+        return (ScheduleTool(self, is_bound=is_bound),)
+
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
         self._lock = threading.Lock()
 
-    def list(self, scope: MemoryScope) -> list[CronJob]:
+    def list(self, scope: IdentityScope) -> list[CronJob]:
         with self._lock:
             return _load(self.root / scope.storage_key)
 
-    def add(self, scope: MemoryScope, job: CronJob) -> CronJob:
+    def add(self, scope: IdentityScope, job: CronJob) -> CronJob:
         with self._lock:
             directory = ensure_scope_dir(self.root, scope)
             _save(directory, [*_load(directory), job])
         return job
 
-    def remove(self, scope: MemoryScope, job_id: str) -> bool:
+    def remove(self, scope: IdentityScope, job_id: str) -> bool:
         with self._lock:
             directory = self.root / scope.storage_key
             jobs = _load(directory)

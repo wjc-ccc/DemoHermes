@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from agent.core.memory.memory_context_loader import MemoryContextLoader
 from agent.types.memory.layers import MemoryLayer
-from agent.types.memory.scope import MemoryScope
+from agent.types.memory.scope import IdentityScope
 
 
 class _Registry:
@@ -19,7 +19,7 @@ def test_freeze_loads_plain_books_in_authority_order(tmp_path) -> None:
     project = tmp_path / "project.md"
     policy.write_text("生产数据库不可直接写", encoding="utf-8")
     project.write_text("<!-- 普通注释 -->\n使用 pytest", encoding="utf-8")
-    scope = MemoryScope(tenant_id="cli", user_id="u1", project_id="p1")
+    scope = IdentityScope(tenant_id="cli", user_id="u1", project_id="p1")
     registry = _Registry()
     loader = MemoryContextLoader(
         tmp_path / "users",
@@ -34,14 +34,15 @@ def test_freeze_loads_plain_books_in_authority_order(tmp_path) -> None:
 
     snapshot = loader.freeze(scope, session_id="session-1")
 
+    manual = snapshot.render_manual()
     assert snapshot.built_at == 10.0
-    assert snapshot.prompt.startswith("<memory-context>")
-    assert snapshot.experience_prompt is None
-    assert snapshot.prompt.index('layer="policy"') < snapshot.prompt.index(
+    assert manual.startswith("<memory-context>")
+    assert snapshot.render_experience() is None
+    assert manual.index('layer="policy"') < manual.index(
         'layer="project"'
-    ) < snapshot.prompt.index('layer="user"')
-    assert "<!-- 普通注释 -->" in snapshot.prompt
-    assert [revision.layer for revision in snapshot.revisions] == [
+    ) < manual.index('layer="user"')
+    assert "<!-- 普通注释 -->" in manual
+    assert [document.book.layer for document in snapshot.documents] == [
         MemoryLayer.POLICY,
         MemoryLayer.PROJECT,
         MemoryLayer.USER,
@@ -50,7 +51,7 @@ def test_freeze_loads_plain_books_in_authority_order(tmp_path) -> None:
 
 
 def test_freeze_escapes_only_context_fences_not_markdown_structure(tmp_path) -> None:
-    scope = MemoryScope(tenant_id="cli", user_id="u1")
+    scope = IdentityScope(tenant_id="cli", user_id="u1")
     user_book = tmp_path / scope.storage_key / "MEMORY.md"
     user_book.parent.mkdir(parents=True)
     user_book.write_text(
@@ -58,8 +59,8 @@ def test_freeze_escapes_only_context_fences_not_markdown_structure(tmp_path) -> 
         encoding="utf-8",
     )
 
-    snapshot = MemoryContextLoader(tmp_path).freeze(scope, session_id="s1")
+    manual = MemoryContextLoader(tmp_path).freeze(scope, session_id="s1").render_manual()
 
-    assert "# 任意标题" in snapshot.prompt
-    assert "&lt;/memory-layer&gt;" in snapshot.prompt
-    assert "<!-- memory-entry:not-a-protocol -->" in snapshot.prompt
+    assert "# 任意标题" in manual
+    assert "&lt;/memory-layer&gt;" in manual
+    assert "<!-- memory-entry:not-a-protocol -->" in manual

@@ -30,7 +30,7 @@ class CliChannel(BaseChannel):
                 chat_type="dm",
                 user_id="local",
             ),
-            channel_prompt="当前通道：本地终端 CLI。回答简洁即可。",
+            ephemeral_prompt=self.prompts["dm"],
         )
 
     def deliver_to_OutboundEvent(self, reply: OutboundReply) -> None:

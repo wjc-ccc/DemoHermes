@@ -19,4 +19,4 @@ def test_real_shell_error_status(tmp_path, command, expected_ok, exit_code):
         context=ToolInvocationContext(session_id='powershell-error-regression'),
     )
     assert result.ok is expected_ok, result.model_dump()
-    assert result.data['exit_code'] == exit_code
+    assert result.output['exit_code'] == exit_code

@@ -1,71 +1,39 @@
-"""运行装配与单轮执行的共享契约，不加载任何业务实现。"""
+"""应用装配的必要设置；模块内部策略不在这里逐项透传。"""
 from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
-from agent.types.action.config import ActionConfig
-from agent.types.action.policy import AssemblyPolicy
-from agent.types.context import ContextBudget
-from agent.types.memory.scope import MemoryScope
-from agent.core.config import LoopConfig
-from agent.types.perception.admission import AdmissionConfig
-from agent.types.perception.result import PerceptionConfig
-from typing import Any, TYPE_CHECKING
+from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
-
-if TYPE_CHECKING:
-    from agent.core.memory.config import (
-        MemoryContextConfig, MemoryExtractionConfig, MemoryReviewConfig, MemoryScheduleConfig,
-        MemoryExperienceConfig,
-    )
-    from agent.core.perception.config import JudgeConfig, TokenEstimateConfig
+from agent.types.channel import ChannelConfig
+from agent.types.gateway import GatewayConfig
 
 
 @dataclass(frozen=True)
 class RuntimeConfig:
-    """装配入口。每个可调类别只放一个 XxxConfig，字段名与类名对应。"""
-
-    workers: int = 2
+    workers: int | None = None
     use_memory: bool = True
     use_action: bool = True
     data_root: Path | None = None
-    action_config: ActionConfig | None = None
-    loop_config: LoopConfig | None = None
-    perception_config: PerceptionConfig | None = None
-    admission_config: AdmissionConfig | None = None
-    judge_config: JudgeConfig | None = None
-    token_estimate_config: TokenEstimateConfig | None = None
-    memory_context_config: MemoryContextConfig | None = None
-    memory_extraction_config: MemoryExtractionConfig | None = None
-    memory_review_config: MemoryReviewConfig | None = None
-    memory_schedule_config: MemoryScheduleConfig | None = None
-    memory_experience_config: MemoryExperienceConfig | None = None
-    manual_tokens: int | None = None
-    experience_tokens: int | None = None
-    context_budget: ContextBudget | None = None
+    system_prompt_path: Path | None = None
+    gateway_config: GatewayConfig | None = None
+    channel_config: ChannelConfig | None = None
 
+    @classmethod
+    def from_dict(cls, values):
+        from agent.types.config import config_from_mapping
+        return config_from_mapping(cls, values)
 
-@dataclass(frozen=True)
-class RuntimeDescription:
-    memory: bool = False
-    action: bool = False
-    storage: str = "sqlite"
-    database: str | None = None
-    model: str = "unknown"
-    tools: tuple[str, ...] = ()
-    skills: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class TurnContext:
-    session_id: str
-    turn_id: str
-    source_message_id: str
-    session_key: str = ""
-    agent_id: str = "main"
-    author_id: str = ""
-    channel: str = ""
-    memory_scope: MemoryScope | None = None
-    assembly_policy: AssemblyPolicy | None = None
+    def __post_init__(self):
+        from agent.types.config import positive_int
+        if self.workers is not None:
+            positive_int("workers", self.workers)
+        for name in ("use_memory", "use_action"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} 必须为 bool")
+        for name, expected in (("gateway_config", GatewayConfig), ("channel_config", ChannelConfig)):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, expected):
+                raise ValueError(f"{name} 必须为 {expected.__name__}")
 
 
 class EnvironmentSnapshot(BaseModel):

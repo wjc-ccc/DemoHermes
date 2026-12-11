@@ -6,14 +6,13 @@ import pytest
 from agent.core.storage.sqlite.runtime_storage import RuntimeStorage
 from agent.core.memory.memory_context_loader import MemoryContextLoader
 from agent.core.memory.memory_scope import build_memory_scope
-from agent.types.memory.trace import MemoryItemTrace, MemoryTrace
-from agent.types.memory.trace_categories import MemoryTraceDecision, MemoryTraceOperation
+from agent.types.memory.trace import MemoryRun, MemoryStep
 from agent.types.memory.source import TurnRecord
 from agent.types.conversation import Message
+from agent.types.perception.trace import ModelCallSummary, PerceptionBuildSummary, PerceptionTurnTrace
 from agent.types.channel import SessionSource
 from agent.core.storage.sqlite.document_registry import SqliteDocumentRegistry
 from agent.core.storage.sqlite.session_store import SqliteSessionStore
-from agent.core.storage.sqlite.trace_store import SqliteTraceStore
 from tests.gateway.test_debug_memory_api import _gateway, _get, _start_server, _stop_server, _turn
 
 
@@ -61,6 +60,8 @@ def test_observe_routes_404_when_flag_off(memory_stack):
         status, body = _get(port, "/api/debug/tables")
         assert status == 404
         assert "error" in body
+        status, body = _get(port, "/api/debug/traces/event?event_id=unknown")
+        assert status == 404
         status, body = _get(port, "/api/debug/traces/modules")
         assert status == 404
     finally:
@@ -83,6 +84,18 @@ def test_table_catalog_lists_sessions_and_side_database(memory_stack, tmp_path):
         assert status == 200
         by_name = {item["name"]: item for item in body["databases"]}
         session_tables = {table["name"] for table in by_name["agent"]["tables"]}
+        assert [item["id"] for item in body["modules"]] == [
+            "conversation", "trace", "memory", "action", "skills", "evaluation", "system", "other"]
+        tables = {table["name"]: table for table in by_name["agent"]["tables"]}
+        assert tables["sessions"]["module_id"] == "conversation"
+        assert tables["memory_cards"]["module_id"] == "memory"
+        assert tables["audit_events"]["module_id"] == "system"
+        assert tables["skill_versions"]["module_id"] == "skills"
+        assert all(table["module_id"] == "action" for name, table in tables.items() if name.startswith("action_"))
+        assert all(table["module_id"] == "evaluation" for name, table in tables.items() if name.startswith("eval_"))
+        assert "turn_json" not in {c["name"] for c in tables["turns"]["columns"]}
+        assert next(c for c in tables["tool_calls"]["columns"] if c["name"] == "arguments_json")["group"] == "Raw payload"
+        assert next(c for c in tables["turns"]["columns"] if c["name"] == "input_token_count")["group"] == "API usage"
         assert "sessions" in session_tables
         assert "turns" in session_tables
         session_columns = next(
@@ -92,8 +105,8 @@ def test_table_catalog_lists_sessions_and_side_database(memory_stack, tmp_path):
         )
         assert any(column["name"] == "session_id" and column["pk"] for column in session_columns)
         assert "audit_events" in {table["name"] for table in by_name["agent"]["tables"]}
-        assert {"memory_cards", "memory_experiences", "memory_evidence",
-                "memory_terms", "memory_card_versions", "memory_conflicts"} <= session_tables
+        assert {"memory_cards", "memory_jobs"} <= session_tables
+        assert not {"memory_experiences","memory_evidence","memory_terms","memory_card_versions","memory_conflicts"}.intersection(session_tables)
 
         status, page = _get(
             port, "/api/debug/tables/rows?database=agent&table=sessions&limit=1&offset=0"
@@ -129,51 +142,22 @@ def test_trace_modules_read_perception_note_and_memory_rows(memory_stack):
         TurnRecord(
             turn_id="t-prec",
             session_id=session.session_id,
-            scope=scope,
             user_message_id=session.messages[-1].message_id,
-            assistant_message_ids=(),
-            tool_call_ids=(),
-            started_at=1002.0,
-            finished_at=1003.0,
-            completed=True,
-            interrupted=False,
-            error=None,
-            perception_trace={
-                "metrics": {
-                    "trace_id": "t-prec",
-                    "budget": 100,
-                    "tokens_used": 10,
-                    "budget_usage": 0.1,
-                    "dropped_count": 2,
-                    "message_count": 1,
-                },
-                "records": [
-                    {
-                        "item_name": "history:1",
-                        "priority": 2,
-                        "decision": "dropped",
-                        "reason": "budget",
-                    }
-                ],
-            },
+            started_at=1002,
+            finished_at=1003,
+            status="completed",
         ),
         scope=scope,
+        perception=PerceptionTurnTrace(trace_id="t-prec", builds=(PerceptionBuildSummary(
+            iteration=1, anchor_status="not_needed", admission_projected_count=2, admission_missed_count=1,
+            calls=(ModelCallSummary(purpose="main", attempt=1, duration_ms=2, input_token_count=100,
+                                    output_token_count=4, cached_input_tokens=60),),
+        ),)),
     )
-    RuntimeStorage.open(memory_stack["db"]).traces.put(
-        MemoryTrace(
-            trace_id="tr-1",
-            operation=MemoryTraceOperation.VALIDATE,
-            session_id=session.session_id,
-            turn_id="t-prec",
-            items=(
-                MemoryItemTrace(
-                    trace_item_id="ti-1",
-                    decision=MemoryTraceDecision.ACCEPTED,
-                    type="preference",
-                ),
-            ),
-        )
-    )
+    RuntimeStorage.open(memory_stack["db"]).memory_traces.put(
+        MemoryRun(run_id="run-1",scope_key=scope.storage_key,name="memory.turn",status="succeeded",
+            steps=(MemoryStep(name="markdown.read",status="loaded",outputs={"source_ref":"file:policy.md","content":"original"}),)),
+        turn_ids=("t-prec",))
     server, port = _serve(memory_stack, {"agent": memory_stack["db"]}, enable_memory_debug=True)
     try:
         status, modules = _get(port, "/api/debug/traces/modules")
@@ -181,32 +165,57 @@ def test_trace_modules_read_perception_note_and_memory_rows(memory_stack):
         by_module = {item["module"]: item for item in modules["modules"]}
         assert set(by_module) == {"perception", "memory"}
         assert by_module["perception"]["persisted"] is True
-        assert "当前进程" in by_module["perception"]["note"]
+        assert "质量摘要" in by_module["perception"]["note"]
         assert by_module["memory"]["note"] is None
 
         status, perception = _get(port, "/api/debug/traces?module=perception")
         assert status == 200
         names = [column["name"] for column in perception["columns"]]
         assert "trace_id" in names
-        assert "conversation" in names
-        assert "dropped_count" in names
+        assert not {"conversation", "records", "dropped_count", "message_count"}.intersection(names)
+        assert "readback_miss_rate" in names
         row = perception["rows"][0]
         assert row["trace_id"] == "t-prec"
-        assert "perception-row" in row["conversation"]
-        assert "budget" in row["records"]
+        assert row["readback_miss_rate"] == 0.5
+        assert row["input_token_count"] == 100
+        assert row["cache_hit_rate"] == 0.6
+        assert next(column for column in perception["columns"] if column["name"] == "cache_hit_rate")["group"] == "API usage"
+        assert row["status"] == "degraded"
+        status, detail = _get(port, '/api/debug/memory/trace?turn_id=t-prec&iteration=1')
+        assert status == 200
+        assert detail["build"]["cache_hit_rate"] == 0.6
+        assert detail["build"]["calls"][0]["cache_hit_rate"] == 0.6
+        assert detail["build"]["calls"][0]["cached_input_tokens"] == 60
+        assert "usage" not in detail["build"]["calls"][0]
+        status, filtered = _get(port, '/api/debug/traces?module=perception&filters=%7B%22anchor_status%22%3A%22not_needed%22%7D')
+        assert status == 200 and filtered["total"] == 1
 
         status, memory = _get(port, "/api/debug/traces?module=memory")
         assert status == 200
-        assert memory["rows"][0]["trace_id"] == "tr-1"
-        assert memory["rows"][0]["operation"] == "validate"
-        assert "preference" in memory["rows"][0]["items"]
+        trace_id=memory['rows'][0]['trace_id']
+        assert memory["rows"][0]["turn_id"] == "t-prec"
+        assert "event_type" not in memory["rows"][0]
+        assert "items" not in memory["rows"][0]
+        assert [column['name'] for column in memory['columns']][:6]==names[:6]
+        assert memory['rows'][0]['created_at']==perception['rows'][0]['created_at']
+        assert 'started_at' not in memory['rows'][0]
 
-        assert memory["filter_options"]["operation"] == ["validate"]
+        assert "event_type" not in memory["filter_options"]
         status, filtered = _get(
-            port, '/api/debug/traces?module=memory&filters=%7B%22operation%22%3A%22validate%22%7D'
+            port, '/api/debug/traces?module=memory&filters=%7B%22status%22%3A%22ok%22%7D'
         )
         assert status == 200 and filtered["total"] == 1
-        assert filtered["rows"][0]["operation"] == "validate"
+        assert filtered["rows"][0]["status"] == "ok"
+        status, filtered = _get(port, '/api/debug/traces?module=memory&filters=%7B%22turn_id%22%3A%22t-prec%22%7D')
+        assert status == 200 and filtered["total"] == 1
+        status, detail = _get(port, '/api/debug/traces/memory?trace_id='+trace_id)
+        assert status == 200 and detail["trace"]["trace_id"] == trace_id
+        status, run = _get(port, '/api/debug/traces/memory/run?trace_id='+trace_id+'&run_id=run-1')
+        assert status == 200 and run['steps'][0]['outputs']['content']=='original'
+        status, source = _get(port, '/api/debug/traces/memory/source?trace_id='+trace_id+'&source_ref=file%3Apolicy.md')
+        assert status == 200 and not source["available"]
+        status, rejected = _get(port, '/api/debug/traces/memory/source?trace_id='+trace_id+'&source_ref=card%3Aunrelated')
+        assert status == 400
 
         status, rejected = _get(port, "/api/debug/traces?module=skill")
         assert status == 400

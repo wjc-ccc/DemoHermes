@@ -3,6 +3,7 @@
 优先调用本机 rg。没有 rg 时用同样的参数和输出形状搜索，并且只应用 .gitignore。
 """
 from __future__ import annotations
+from dataclasses import replace
 
 import json
 import re
@@ -12,29 +13,11 @@ from pathlib import Path
 
 from agent.core.tools.base import Tool
 from agent.core.tools.local_support import absolute_path, cwd_for, glob_match, iter_search_files
-from agent.types.action.policy import ToolPolicy
-from agent.types.tools import ToolCallResult, ToolInvocationContext
+from agent.types.builtin_tools import GrepToolPolicy
+from agent.types.tools import ToolCallResult, ToolInvocationContext, tool_output
 
 
-TYPE_GLOBS = {
-    "py": ["*.py"],
-    "python": ["*.py"],
-    "js": ["*.js", "*.jsx"],
-    "ts": ["*.ts", "*.tsx"],
-    "tsx": ["*.tsx"],
-    "rust": ["*.rs"],
-    "rs": ["*.rs"],
-    "go": ["*.go"],
-    "md": ["*.md"],
-    "json": ["*.json"],
-    "yaml": ["*.yml", "*.yaml"],
-    "yml": ["*.yml", "*.yaml"],
-    "toml": ["*.toml"],
-    "html": ["*.html", "*.htm"],
-    "css": ["*.css"],
-    "sh": ["*.sh"],
-    "ps1": ["*.ps1"],
-}
+from agent.types.grep_tool import GrepConfig
 
 
 class GrepTool(Tool):
@@ -64,14 +47,12 @@ class GrepTool(Tool):
         },
         "required": ["pattern"],
     }
-    action_policy = ToolPolicy(
-        when_to_use="知道要找的文本或正则、但还不知道它在哪个文件里时使用",
-        when_not_to_use="不要用它读取整个文件，也不要用它按文件名查找",
-        effect="read",
-        risk="low",
-        max_calls_per_turn=64,
-        timeout_s=120,
-    )
+    action_contract = GrepToolPolicy.action_contract
+
+    def __init__(self, *, config: GrepConfig | None = None):
+        self.config = config or GrepConfig()
+        self.action_contract = replace(self.action_contract, policy=self.action_contract.policy.model_copy(update={"timeout_s": max(
+            self.action_contract.policy.timeout_s, self.config.timeout_seconds)}))
 
     def execute(self, arguments: dict, *, context: ToolInvocationContext) -> ToolCallResult:
         pattern = arguments.get("pattern")
@@ -112,38 +93,40 @@ class GrepTool(Tool):
             explicit_file=explicit_file,
             file_glob=file_glob,
             file_type=file_type,
-            multiline=multiline,
+            multiline=multiline, config=self.config,
         )
         if error:
             return ToolCallResult(ok=False, error=error)
         selected = matches[offset : offset + head_limit if head_limit else None]
         if offset and not selected and matches:
-            return ToolCallResult(ok=True, result_text="该偏移之后没有匹配。", data={"count": 0})
+            return ToolCallResult(ok=True, output=tool_output("该偏移之后没有匹配。", count=0))
         if not selected:
-            return ToolCallResult(ok=True, result_text="没有匹配。", data={"count": 0})
+            return ToolCallResult(ok=True, output=tool_output("没有匹配。", count=0))
         text = _render(mode, selected, total=len(matches))
-        return ToolCallResult(ok=True, result_text=text, data={"count": len(selected), "total": len(matches)})
+        return ToolCallResult(ok=True, output=tool_output(text, count=len(selected), total=len(matches)))
 
 
-def _search(pattern, root: Path, *, explicit_file: bool, file_glob: str | None, file_type: str | None, multiline: bool):
+def _search(pattern, root: Path, *, explicit_file: bool, file_glob: str | None, file_type: str | None, multiline: bool, config: GrepConfig | None = None):
+    config = config or GrepConfig()
     python_args = dict(
         pattern=pattern,
         root=root,
         explicit_file=explicit_file,
         file_glob=file_glob,
         file_type=file_type,
-        multiline=multiline,
+        multiline=multiline, config=config,
     )
     rg = shutil.which("rg")
     if rg:
-        matches, error = _search_rg(rg, pattern, root, file_glob=file_glob, file_type=file_type, multiline=multiline)
+        matches, error = _search_rg(rg, pattern, root, file_glob=file_glob, file_type=file_type, multiline=multiline, config=config)
         if error and ("unrecognized" in error.lower() or "unexpected argument" in error.lower()):
             return _search_python(**python_args)
         return matches, error
     return _search_python(**python_args)
 
 
-def _search_rg(rg, pattern, root: Path, *, file_glob, file_type, multiline):
+def _search_rg(rg, pattern, root: Path, *, file_glob, file_type, multiline, config: GrepConfig | None = None):
+    config = config or GrepConfig()
     command = [rg, "--json", "--no-config", "--no-require-git"]
     if multiline:
         command.append("-U")
@@ -159,7 +142,7 @@ def _search_rg(rg, pattern, root: Path, *, file_glob, file_type, multiline):
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=110,
+            timeout=config.timeout_seconds,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -184,14 +167,15 @@ def _search_rg(rg, pattern, root: Path, *, file_glob, file_type, multiline):
     return matches, None
 
 
-def _search_python(pattern, root: Path, *, explicit_file: bool, file_glob, file_type, multiline):
+def _search_python(pattern, root: Path, *, explicit_file: bool, file_glob, file_type, multiline, config: GrepConfig | None = None):
+    config = config or GrepConfig()
     try:
         expression = re.compile(pattern, re.MULTILINE if multiline else 0)
     except re.error as exc:
         return [], f"正则无法编译: {exc}"
     type_globs = None
     if file_type:
-        type_globs = TYPE_GLOBS.get(file_type)
+        type_globs = config.type_globs.get(file_type)
         if type_globs is None:
             return [], f"未知的 type: {file_type}。请改用 glob，或安装 rg 后再用它的文件类型。"
     files = [root] if explicit_file else list(iter_search_files(root))
@@ -206,7 +190,7 @@ def _search_python(pattern, root: Path, *, explicit_file: bool, file_glob, file_
             raw = file.read_bytes()
         except OSError:
             continue
-        if b"\0" in raw[:8192]:
+        if b"\0" in raw[:config.binary_probe_bytes]:
             continue
         try:
             text = raw.decode("utf-8")

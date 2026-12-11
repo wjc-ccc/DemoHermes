@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>黄金轨迹 · 原始数据</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header><a href="/" class="brand">G<span>·</span> 黄金轨迹</a><span class="badge">仅数据 · 未运行</span><button id="refresh">刷新</button></header>
+  <main>
+    <section class="heading"><p class="eyebrow">GOLDEN TRAJECTORY / MEMORY EVALUATION</p><h1>对话、记忆与决策评测</h1><p id="dataset">正在读取本地数据…</p><p id="dataset-description" class="muted">原文与标准答案保持冻结。长短上下文分别对比原文组与正式压缩组，每份答案保存后立即评分。</p></section>
+    <section class="controls"><label>数据集<select id="dataset-select" aria-label="选择评测数据集"></select></label><label id="case-group-label" hidden>案例类型<select id="case-group"><option value="basic">基础对话</option><option value="calibration">JEV 校准</option><option value="lifecycle">生命周期</option><option value="probe">Anchor／上下文 JEV 展示</option><option value="all">全部案例</option></select></label><span class="muted">日常对话与原有黄金轨迹共用只读展示，切换不会调用模型。</span></section>
+    <p id="error" role="alert" hidden></p>
+    <section id="counts" class="counts" aria-label="数据数量"></section>
+    <section id="evaluation" class="question" hidden><div class="eval-head"><h2>当前评测</h2><label>评测结果<select id="eval-run"></select></label></div><p id="run-state"></p><div id="eval-groups" class="table-scroll"></div><p id="eval-savings"></p><details><summary>实际调用用量（主模型、JEV、Anchor、评分分开）</summary><pre id="eval-usage"></pre></details><p class="muted">未完成不计入正确率分母；已完成的未知评分保守不计正确。缺失 usage 保持未知，评分消耗单列。节省率只计算完整配对的整轮主模型输入，不是首轮缩减量。进入场景的黄金问题可查看回答与判官原始输出。</p></section>
+    <nav id="categories" aria-label="场景分类"></nav>
+    <section id="catalog"><h2>场景目录</h2><div id="scenes" class="scenes"></div></section>
+    <section id="detail" hidden>
+      <button id="back">← 返回目录</button><h2 id="scene-title"></h2>
+      <div id="golden-controls" class="controls"><label>原文版本<select id="variant"><option value="long">长版</option><option value="short">短版</option></select></label><label>检查点<select id="checkpoint"></select></label><span id="raw-version" class="muted"></span></div>
+      <div id="daily-controls" class="controls" hidden><label>日常案例<select id="daily-case"></select></label><span id="daily-kind" class="muted"></span></div>
+      <div class="tabs" role="tablist"><button data-tab="messages" role="tab" aria-selected="true" class="selected">原始对话</button><button data-tab="questions" role="tab" aria-selected="false">黄金问题与标准答案</button><button data-tab="stages" role="tab" aria-selected="false">上下文与记忆链路</button></div>
+      <section id="messages" role="tabpanel"><div class="paging"><span id="page-label"></span><div><button id="previous">上一页</button><button id="next">下一页</button></div></div><div id="message-list"></div></section>
+      <section id="questions" role="tabpanel" hidden></section>
+      <section id="stages" role="tabpanel" hidden><p id="stage-hint" class="muted">选择一份回答，查看实际输入、提取、判定和卡片变化。</p><div id="stage-list"></div></section>
+    </section>
+    <footer>页面只读 · 刷新页面不会调用模型</footer>
+  </main>
+  <dialog id="message-dialog"><div class="dialog-head"><strong>完整原始消息</strong><button id="close-dialog">关闭</button></div><pre id="message-content"></pre></dialog>
+</body>
+</html>

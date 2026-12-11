@@ -5,11 +5,14 @@ import re
 import unicodedata
 from datetime import datetime
 from typing import Any, Literal, Mapping
-from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, computed_field, model_validator
 from agent.types.memory.layers import MemoryLayer, validate_item_type
-from agent.types.memory.scope import MemoryScope
-from agent.types.memory.source import EvidenceRef
-from agent.types.memory.categories import ExperienceOutcome, UserCardKind, UserCardStatus
+from agent.types.memory.scope import IdentityScope
+from agent.types.memory.categories import (
+    ExperienceOutcome,
+    UserCardKind,
+    UserCardStatus,
+)
 
 
 # 职责：定义上下文原子投影和结构化 User 卡，生成稳定事实的 slot_key。
@@ -22,13 +25,26 @@ def content_sha256(content: str) -> str:
 
 
 _SLOT_ALIASES = {
-    "用户": "user", "我": "user", "user": "user", "用户本人": "user", "本人": "user", "me": "user",
-    "助手": "assistant", "回复": "assistant", "assistant": "assistant",
-    "语言": "response_language", "回复语言": "response_language",
-    "response_language": "response_language", "language": "response_language",
-    "详细程度": "response_detail", "回复详细程度": "response_detail",
-    "response_detail": "response_detail", "detail": "response_detail",
-    "姓名": "display_name", "名字": "display_name", "display_name": "display_name",
+    "用户": "user",
+    "我": "user",
+    "user": "user",
+    "用户本人": "user",
+    "本人": "user",
+    "me": "user",
+    "助手": "assistant",
+    "回复": "assistant",
+    "assistant": "assistant",
+    "语言": "response_language",
+    "回复语言": "response_language",
+    "response_language": "response_language",
+    "language": "response_language",
+    "详细程度": "response_detail",
+    "回复详细程度": "response_detail",
+    "response_detail": "response_detail",
+    "detail": "response_detail",
+    "姓名": "display_name",
+    "名字": "display_name",
+    "display_name": "display_name",
 }
 
 
@@ -58,12 +74,11 @@ class MemoryItem(BaseModel):
     type: str
     source_type: str
     source_ref: str
-    scope: MemoryScope = Field(default_factory=MemoryScope)
+    scope: IdentityScope = Field(default_factory=IdentityScope)
     title: str | None = None
     content: str
     summary: str | None = None
     priority: int = Field(default=50, ge=0, le=100)
-    token_count: int = Field(default=0, ge=0)
     content_hash: str
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -79,6 +94,7 @@ class MemoryItem(BaseModel):
 
 """Policy 层原子文档投影。"""
 
+
 class PolicyItem(MemoryItem):
     layer: Literal[MemoryLayer.POLICY] = MemoryLayer.POLICY
     path: str
@@ -89,6 +105,7 @@ class PolicyItem(MemoryItem):
 
 """Project 层原子文档投影。"""
 
+
 class ProjectItem(MemoryItem):
     layer: Literal[MemoryLayer.PROJECT] = MemoryLayer.PROJECT
     path: str
@@ -96,82 +113,91 @@ class ProjectItem(MemoryItem):
     metadata: dict = Field(default_factory=dict)
 
 
-"""User 层结构化长期记忆。"""
+class CardSourceRefItem(BaseModel):
+    """只保存真实引用，原文、时间和角色仍在运行事实中。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    source_type: Literal["message", "tool_call", "manual"]
+    source_id: str = Field(min_length=1)
+
 
 class UserMemoryItem(BaseModel):
-    """一张有证据的原子用户卡；经验字段描述一次观察。"""
+    """卡片的最小业务协议；正文、来源和统计各保存一次。"""
 
-    model_config = ConfigDict(frozen=True)
-
-    item_id: str
-    layer: Literal[MemoryLayer.USER] = MemoryLayer.USER
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    card_id: str = Field(validation_alias=AliasChoices("card_id", "item_id"))
+    scope_key: str = Field(min_length=1)
     kind: UserCardKind
     slot_key: str | None = None
-    source_type: str
-    source_ref: str
-    scope: MemoryScope = Field(default_factory=MemoryScope)
-    title: str | None = None
-    content: str
-    summary: str | None = None
-    priority: int = Field(default=50, ge=0, le=100)
-    token_count: int = Field(default=0, ge=0)
-    content_hash: str
-    created_at: datetime | None = None
-    updated_at: datetime | None = None
-    metadata: Mapping[str, Any] = Field(default_factory=dict)
-    status: UserCardStatus = UserCardStatus.ACTIVE
-    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
-    source_authority: str
-    valid_from: datetime | None = None
-    valid_until: datetime | None = None
-    supersedes_item_id: str | None = None
-    revision: int = Field(default=1, ge=1)
-    last_confirmed_at: datetime | None = None
+    payload: dict[str, str]
     keywords: tuple[str, ...] = ()
-    evidence: tuple[EvidenceRef, ...] = ()
-    applicability: str | None = None
-    action: str | None = None
-    outcome: str | None = None
-    limitations: str | None = None
-    outcome_status: ExperienceOutcome | None = None
+    source_refs: tuple[CardSourceRefItem, ...] = ()
+    status: UserCardStatus = UserCardStatus.ACTIVE
+    revision: int = Field(default=1, ge=1)
+    updated_at: datetime | None = None
     used_count: int = Field(default=0, ge=0)
     judge_count: int = Field(default=0, ge=0)
     effective_count: int = Field(default=0, ge=0)
     helpful_count: int = Field(default=0, ge=0)
     harmful_count: int = Field(default=0, ge=0)
-    recall_enabled: bool = True
-
-    @computed_field
-    @property
-    def source_message_ids(self) -> tuple[str, ...]:
-        """直接从证据投影来源，避免另一份来源列表与证据表失去同步。"""
-        return tuple(dict.fromkeys(ref.source_id for ref in self.evidence
-                                   if ref.source_type == "message"))
-
-    @computed_field
-    @property
-    def maturity(self) -> float:
-        """只由具有明确正负观察的反馈计算；未知与未采纳不作为负面。"""
-        return (self.helpful_count - self.harmful_count) / (self.helpful_count + self.harmful_count + 3)
+    embedding: dict | None = None
 
     @model_validator(mode="after")
-    def _validate_card(self) -> "UserMemoryItem":
-        if self.content_hash != content_sha256(self.content):
-            raise ValueError("content_hash 与 content 不一致")
+    def validate_card(self):
         if self.kind is UserCardKind.REUSABLE_EXPERIENCE:
+            required = {
+                "applicability",
+                "action",
+                "outcome",
+                "limitations",
+                "outcome_status",
+            }
+            if set(self.payload) - required - {"subject"} or not required <= set(
+                self.payload
+            ):
+                raise ValueError("经验必须且只能包含业务经验字段")
+            ExperienceOutcome(self.payload["outcome_status"])
+            # Upper bounds are runtime policy, checked by MemoryValidator.
+            if not self.keywords:
+                raise ValueError("经验至少需要一个检索词")
             if self.slot_key is not None:
-                raise ValueError("经验卡片没有事实槽位")
-        elif not self.slot_key:
-            raise ValueError("事实卡片必须有 slot_key")
-        if not (self.helpful_count + self.harmful_count <= self.effective_count
-                <= self.judge_count <= self.used_count):
-            raise ValueError("卡片反馈计数不满足正负观察、采纳、判定与曝光的包含关系")
+                raise ValueError("经验不占事实槽位")
+        else:
+            required = {"subject", "attribute", "content"}
+            if set(self.payload) != required:
+                raise ValueError("事实必须给出对象、属性和正文")
+            if self.slot_key != make_slot_key(
+                self.kind, self.payload["subject"], self.payload["attribute"]
+            ):
+                raise ValueError("事实槽位与正文归属不一致")
+        if any(not self.payload[k].strip() for k in required):
+            raise ValueError("卡片业务字段不能为空")
+        if (
+            not self.helpful_count + self.harmful_count
+            <= self.effective_count
+            <= self.judge_count
+            <= self.used_count
+        ):
+            raise ValueError("使用计数不满足包含关系")
+        if self.embedding is not None:
+            import math
+
+            if (
+                set(self.embedding) != {"model", "vector"}
+                or not isinstance(self.embedding["model"], str)
+                or not self.embedding["model"]
+            ):
+                raise ValueError("向量缓存只保存模型和向量")
+            vector = self.embedding["vector"]
+            if (
+                not isinstance(vector, (list, tuple))
+                or not vector
+                or any(
+                    isinstance(x, bool)
+                    or not isinstance(x, (int, float))
+                    or not math.isfinite(x)
+                    for x in vector
+                )
+            ):
+                raise ValueError("向量必须包含有限数值")
         return self
-
-
-# """Scratchpad 层单轮临时原子。"""
-
-# class ScratchpadItem(MemoryItem):
-#     layer: Literal[MemoryLayer.SCRATCHPAD] = MemoryLayer.SCRATCHPAD
-#     turn_id: str
-#     expires_at: datetime | None = None

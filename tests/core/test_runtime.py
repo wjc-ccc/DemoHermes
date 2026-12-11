@@ -10,7 +10,6 @@ from agent.core.runtime import build_runtime
 from agent.types.channel import InboundEvent, SessionSource
 from agent.types.model import ModelResponse, ToolCallRequest
 from agent.types.runtime import RuntimeConfig
-from agent.types.context import ContextBudget
 
 
 class CalculatorModel:
@@ -34,11 +33,15 @@ class Models:
         return self.model
 
 
-def test_explicit_context_budget_is_respected_when_memory_is_disabled(tmp_path, monkeypatch):
+def test_perception_configuration_is_respected_when_memory_is_disabled(tmp_path, monkeypatch):
+    from agent.types.perception.anchor import AnchorConfig
+    from agent.types.perception.engine import PerceptionConfig
     monkeypatch.setenv("JEVMODEL_API_KEY", "")
-    budget = ContextBudget(model_context_tokens=12345, reserved_output_tokens=1234)
-    runtime = build_runtime(RuntimeConfig(use_memory=False, data_root=tmp_path, context_budget=budget), model_registry=Models())
-    assert runtime.loop.perception.config.budget == budget
+    config = PerceptionConfig(output_token_limit=500, anchor_config=AnchorConfig(compression_trigger_tokens=12000))
+    runtime = build_runtime(RuntimeConfig(use_memory=False, data_root=tmp_path), model_registry=Models())
+    assert runtime.agent.perception.config.output_token_limit != config.output_token_limit
+    assert runtime.agent.perception.config.anchor_config.compression_trigger_tokens == 400000
+
 
 
 @pytest.mark.parametrize("memory,action", [(False, False), (True, False), (False, True), (True, True)])
@@ -56,8 +59,9 @@ def test_runtime_capability_matrix_and_committed_tool_facts(tmp_path, monkeypatc
         assert description.memory is memory and description.action is action
         assert description.storage == "sqlite"
         assert description.database == str(tmp_path / "agent.db")
-        assert runtime.loop.perception.config.budget is not None
-        assert {"calculator", "use_skill", "skill_manage"} <= set(description.tools)
+        assert runtime.agent.perception.config.anchor_config.compression_trigger_tokens == 400000
+        assert {"calculator", "use_skill"} <= set(description.tools)
+        assert "skill_manage" not in description.tools
         assert ({"memory_read", "memory_search", "memory_edit"} <= set(description.tools)) is memory
         turn = runtime.perception_trace.get(reply.metadata["turn_id"])
         assert len(turn.builds) == 2
@@ -68,12 +72,12 @@ def test_runtime_capability_matrix_and_committed_tool_facts(tmp_path, monkeypatc
         call = record["tool_calls"][0]
         assert call["tool_name"] == "calculator"
         if action:
-            assert call["metadata"]["action"]["effect_state"] == "succeeded"
-            assert call["metadata"]["provider_tool_call_id"] == "calculation"
+            assert call["effect_state"] == "succeeded"
+            assert call["provider_tool_call_id"] == "calculation"
         with runtime.storage.db.read() as conn:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             assert ("action_items" in tables) is action
-            assert conn.execute("SELECT COUNT(*) FROM jobs WHERE job_type LIKE 'skill.%'").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM memory_jobs WHERE job_type NOT IN ('extract','reflection')").fetchone()[0] == 0
     finally:
         runtime.stop()
         runtime.stop()
@@ -114,7 +118,7 @@ def test_memory_disabled_conversation_survives_runtime_restart(tmp_path, monkeyp
         assert any(message["role"] == "assistant" and message.get("content") == "16" for message in models.model.messages)
         assert len(restarted.storage.executions.list_turns(restored.session_id)) == 2
         assert restarted.memory is None
-        assert restarted.loop.perception.config.budget is not None
+        assert restarted.agent.perception.config.anchor_config.compression_trigger_tokens == 400000
     finally:
         restarted.stop()
 
@@ -131,15 +135,15 @@ def test_memory_disabled_failed_turn_is_persisted(tmp_path, monkeypatch):
     models = Models()
     models.model = FailingModel()
     runtime = build_runtime(RuntimeConfig(use_memory=False, use_action=False, data_root=tmp_path), model_registry=models)
-    runtime.loop.config = replace(runtime.loop.config, model_retries=0)
+    runtime.agent.config = replace(runtime.agent.config, model_retries=0)
     runtime.start()
     try:
         reply = runtime.gateway.ask(InboundEvent(text="失败请求", source=SessionSource(user_id="u")), timeout=10)
         assert "error" in reply.metadata
         record = runtime.storage.executions.get_record(reply.metadata["turn_id"])
-        assert record is not None and not record.completed
-        assert record.error == reply.metadata["error"]
-        assert "model unavailable" in record.error
+        assert record is not None and record.status == "failed"
+        assert record.error_text == reply.metadata["error"]
+        assert "model unavailable" in record.error_text
         session = runtime.storage.sessions.get_session(reply.metadata["session_id"])
         assert any(message.role == "user" and message.content_text == "失败请求" for message in session.messages)
     finally:

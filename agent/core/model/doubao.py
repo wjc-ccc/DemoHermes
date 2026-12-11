@@ -15,9 +15,9 @@ _DEFAULT_BASE_URL = "https://ark.cn-beijing.volces.com/api/plan"
 class DoubaoModel(ClaudeModel):
     name = "doubao"
 
-    def __init__(self, model_name: str | None = None):
+    def __init__(self, model_name: str | None = None, *, config=None):
         super().__init__(
-            model_name=model_name,
+            model_name=model_name, config=config,
             api_key=DOUBAO_API_KEY or "",
             base_url=DOUBAO_BASE_URL or _DEFAULT_BASE_URL,
         )

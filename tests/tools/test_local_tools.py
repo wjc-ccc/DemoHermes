@@ -52,8 +52,8 @@ def test_relative_path_is_rejected_and_absolute_path_outside_repo_works(tmp_path
     assert "绝对路径" in rejected.error
     loaded = reader.execute({"file_path": str(target)}, context=_context("absolute"))
     assert loaded.ok
-    assert "outside-body" in loaded.result_text
-    assert loaded.data["full_read"] is True
+    assert "outside-body" in loaded.text
+    assert loaded.output["full_read"] is True
 
 
 def test_edit_and_overwrite_require_a_full_read(tmp_path: Path):
@@ -72,7 +72,7 @@ def test_edit_and_overwrite_require_a_full_read(tmp_path: Path):
     assert target.read_text(encoding="utf-8") == "alpha\nalpha\n"
 
     partial = reader.execute({"file_path": str(target), "limit": 1}, context=context)
-    assert partial.ok and "部分视图" in partial.result_text
+    assert partial.ok and "部分视图" in partial.text
     still_blocked = editor.execute(
         {"file_path": str(target), "old_string": "alpha", "new_string": "beta"},
         context=context,
@@ -84,7 +84,7 @@ def test_edit_and_overwrite_require_a_full_read(tmp_path: Path):
     assert "完整读取" in overwrite.error
 
     full = reader.execute({"file_path": str(target)}, context=context)
-    assert full.ok and full.data["full_read"] is True
+    assert full.ok and full.output["full_read"] is True
     ambiguous = editor.execute(
         {"file_path": str(target), "old_string": "alpha", "new_string": "beta"},
         context=context,
@@ -117,23 +117,23 @@ def test_glob_includes_gitignored_files_and_grep_skips_them(tmp_path: Path):
 
     listed = GlobTool().execute({"pattern": "**/*", "path": str(tmp_path)}, context=context)
     assert listed.ok
-    assert "visible.txt" in listed.result_text
-    assert "secret.txt" in listed.result_text
+    assert "visible.txt" in listed.text
+    assert "secret.txt" in listed.text
 
     found = GrepTool().execute(
         {"pattern": "needle", "path": str(tmp_path), "output_mode": "content"},
         context=context,
     )
     assert found.ok
-    assert "visible.txt" in found.result_text
-    assert "secret.txt" not in found.result_text
+    assert "visible.txt" in found.text
+    assert "secret.txt" not in found.text
 
     direct = GrepTool().execute(
         {"pattern": "needle", "path": str(tmp_path / "secret.txt"), "output_mode": "content"},
         context=context,
     )
     assert direct.ok
-    assert "needle" in direct.result_text
+    assert "needle" in direct.text
 
 
 def test_bash_keeps_cwd_and_moves_timeout_to_background(tmp_path: Path):
@@ -144,18 +144,18 @@ def test_bash_keeps_cwd_and_moves_timeout_to_background(tmp_path: Path):
         assert moved.ok, moved.error
         shown = bash.execute({"command": _pwd(), "timeout": 20000}, context=context)
         assert shown.ok, shown.error
-        assert Path(shown.result_text.strip().splitlines()[-1]).resolve() == tmp_path.resolve()
+        assert Path(shown.text.strip().splitlines()[-1]).resolve() == tmp_path.resolve()
 
         echoed = bash.execute({"command": _echo("hello-local"), "timeout": 20000}, context=context)
         assert echoed.ok
-        assert "hello-local" in echoed.result_text
+        assert "hello-local" in echoed.text
 
         background = bash.execute({"command": _sleep(), "timeout": 1500}, context=context)
         assert background.ok
-        assert background.data["background"] is True
-        assert "输出文件" in background.result_text
-        assert Path(background.data["output_path"]).exists()
-        assert _pid_running(background.data["pid"])
+        assert background.output["background"] is True
+        assert "输出文件" in background.text
+        assert Path(background.output["output_path"]).exists()
+        assert _pid_running(background.output["pid"])
     finally:
         stop_background()
 

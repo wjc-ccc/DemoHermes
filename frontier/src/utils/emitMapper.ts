@@ -23,7 +23,7 @@ function formatDetail(type: string, data: Record<string, unknown>): string {
     case 'turn_start':
       return String(d.user_text || '')
     case 'llm_request':
-      return `第 ${d.iteration} 次迭代 · 上下文 ${d.message_count} 条消息 / ${d.total_chars} 字符`
+      return `第 ${d.iteration} 次迭代 · 构建 ${d.build_duration_ms ?? "—"} ms · 压缩 ${d.anchor_status ?? "—"}`
     case 'llm_response': {
       const toolCalls = (d.tool_calls as Array<{ name: string; arguments: unknown }> | undefined) || []
       const tcs = toolCalls.map((t) => `→ ${t.name}(${JSON.stringify(t.arguments)})`)

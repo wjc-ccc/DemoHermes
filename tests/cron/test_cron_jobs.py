@@ -4,10 +4,10 @@ from datetime import datetime
 import pytest
 
 from agent.core.cron.jobs import CronJob, JobStore, next_daily, parse_at
-from agent.types.memory.scope import MemoryScope
+from agent.types.memory.scope import IdentityScope
 
-ALICE = MemoryScope(tenant_id="feishu", user_id="ou_alice")
-BOB = MemoryScope(tenant_id="feishu", user_id="ou_bob")
+ALICE = IdentityScope(tenant_id="feishu", user_id="ou_alice")
+BOB = IdentityScope(tenant_id="feishu", user_id="ou_bob")
 NOW = datetime(2026, 10, 16, 10, 0).timestamp()
 
 
@@ -34,7 +34,8 @@ def test_jobs_are_isolated_by_scope(tmp_path):
     store.add(BOB, _job(text="b"))
     assert [job.text for job in store.list(ALICE)] == ["a"]
     assert [job.text for job in store.list(BOB)] == ["b"]
-    assert (tmp_path / ALICE.storage_key / "scope.json").exists()
+    assert (tmp_path / ALICE.storage_key).is_dir()
+    assert not (tmp_path / ALICE.storage_key / "scope.json").exists()
 
 
 def test_remove_only_touches_own_scope(tmp_path):

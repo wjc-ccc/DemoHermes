@@ -1,10 +1,9 @@
 from agent.types.tools import ToolInvocationContext
-from tests.loop_fakes import action_turn
 import threading
 import time
 import uuid
 import pytest
-from agent.core.action.catalog import ActionToolCatalog
+from agent.core.tools.module import Tools
 from agent.types.action.config import ActionConfig
 from agent.types.action.policy import ToolPolicy, Toolset
 from agent.core.action.runtime import ActionRuntime
@@ -13,7 +12,7 @@ from agent.core.action.storage.migrations import schema_directory
 from agent.types.conversation import Session, Message
 from agent.types.model import ToolCallRequest
 from agent.core.tools.base import Tool
-from agent.types.tools import ToolCallResult
+from agent.types.tools import ToolCallResult, ActionContract, ToolSnapshot, tool_output
 from agent.core.storage.sqlite.runtime_storage import RuntimeStorage
 
 
@@ -47,7 +46,7 @@ class Pay(Tool):
             receipt = self.bank.receipts[key]
         if self.bank.lose_response:
             raise RuntimeError("银行已入账，但响应丢失")
-        return ToolCallResult(data=receipt, result_text="已入账")
+        return ToolCallResult(output=tool_output("已入账", **receipt))
 
 
 class Query(Tool):
@@ -61,7 +60,7 @@ class Query(Tool):
 
     def execute(self, arguments, *, context):
         receipt = self.bank.receipts.get(arguments["idempotency_key"])
-        return ToolCallResult(data={"status": "succeeded", "result": receipt} if receipt else {"status": "not_found"})
+        return ToolCallResult(output={"status": "succeeded", "result": receipt} if receipt else {"status": "not_found"})
 
 
 class BankAdapter(BuiltinToolAdapter):
@@ -78,12 +77,14 @@ class BankAdapter(BuiltinToolAdapter):
 def bank_runtime(tmp_path):
     bank = FakeBank()
     storage = RuntimeStorage.open(tmp_path / "agent.db", extra_schema_dirs=(schema_directory(),))
-    catalog = ActionToolCatalog()
+    catalog = Tools()
     pay, query = Pay(bank), Query(bank)
     policy = ToolPolicy(when_to_use="付款", when_not_to_use="未审批或义务不明确时", effect="external", risk="high",
                         permission="user", idempotency="keyed", key_fields=("obligation_id",), recovery_tool=query.name)
-    catalog.register(pay, policy, BankAdapter(pay))
-    catalog.register(query, ToolPolicy(when_to_use="查单", when_not_to_use="付款"), BankAdapter(query))
+    pay.action_contract = ActionContract(policy=policy, adapter=BankAdapter(pay))
+    catalog.load(Provider(pay))
+    query.action_contract = ActionContract(policy=ToolPolicy(when_to_use="查单", when_not_to_use="付款"), adapter=BankAdapter(query))
+    catalog.load(Provider(query))
     config = ActionConfig(toolsets=(Toolset(tools=catalog.names(), max_risk="high"),), lease_ms=20)
     runtime = ActionRuntime(storage.db, catalog, config=config)
     yield bank, storage, runtime
@@ -97,3 +98,29 @@ def context(runtime, *, turn_id=None):
 
 def payment(**changes):
     return ToolCallRequest(id=uuid.uuid4().hex, name="fake_pay", arguments={"obligation_id": "E0007", "amount": 100, **changes})
+
+
+class Provider:
+    def __init__(self, *tools):
+        self.tools = tools
+
+    def get_tools(self):
+        return self.tools
+
+
+class BoundExecution:
+    def __init__(self, runtime, invocation, policy=None):
+        self.runtime, self.invocation = runtime, invocation
+        self._context = runtime.bind_context(invocation, policy=policy)
+        self.snapshot = ToolSnapshot(schemas=tuple(runtime.catalog.get_schemas(context=self._context)))
+
+    def execute(self, requests):
+        return self.runtime._execution.execute(requests, self.invocation, self._context)
+
+
+def action_turn(runtime, session, message, *, turn_id, session_key="", memory_scope=None,
+                assembly_policy=None, agent_id="main"):
+    return BoundExecution(runtime, ToolInvocationContext(session_id=session.session_id,
+        turn_id=turn_id, session_key=session_key, source_message_id=message.message_id,
+        memory_scope=memory_scope, actor_id=session.author_id or "", channel=session.channel,
+        agent_id=agent_id), policy=assembly_policy)
